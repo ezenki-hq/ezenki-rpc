@@ -24,7 +24,7 @@ binding defines how it represents a session.
 
 ## Request identifiers
 
-Each peer owns an independent 16-bit Request ID space for Requests it sends.
+Each peer owns an independent unsigned 16-bit Request ID space for Requests it sends.
 The same numeric Request ID **MAY** be active once in each direction. An
 initiator **MUST NOT** reuse one of its IDs while that Request is active.
 
