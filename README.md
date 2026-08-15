@@ -11,14 +11,14 @@ implementer's control.
 ## Status
 
 Ezenki RPC is currently a protocol specification. The first transport binding
-targets TCP and Unix-domain sockets. Rust, Go, WASM, and other integrations are
-planned but are not implemented yet.
+targets TCP and Unix-domain `SOCK_STREAM` sockets. Rust, Go, WASM, and other
+integrations are planned but are not implemented yet.
 
 ## Documentation
 
 - [Protocol overview](docs/overview.md) — transport-neutral concepts and
   lifecycle rules.
-- [TCP and Unix-socket transport](docs/transports/tcp.md) — binary frame
+- [TCP and Unix `SOCK_STREAM` transport](docs/transports/tcp.md) — binary frame
   layouts, flags, examples, and conformance guidance.
 
 ## Design priorities
