@@ -36,7 +36,8 @@ from B to A; peer A's Reply 42 answers B's Request and travels from A to B.
 
 A normal Request expects exactly one terminal Reply. A fire-and-forget Request
 expects neither a Reply nor a Stream. Its ID is reusable immediately after
-dispatch.
+dispatch. A Reply or Stream for a fire-and-forget Request is a protocol
+violation.
 
 ## Reply
 
