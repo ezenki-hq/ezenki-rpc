@@ -39,6 +39,13 @@ type Session struct {
 	pendingCancels               map[cancelKey]*pendingCancel
 	remoteCancels                map[cancelKey]bool
 	cancelledIncoming            map[uint16]bool
+	nextSessionCancelID          uint16
+	lastRemoteSessionCancel      uint16
+	haveRemoteSessionCancel      bool
+	localSessionCancel           *pendingCancel
+	localSessionDone             chan struct{}
+	lastLocalSessionID           uint16
+	haveLocalSessionID           bool
 }
 
 // NewSession constructs a session around an application supplied transport.

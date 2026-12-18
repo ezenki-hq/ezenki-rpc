@@ -7,6 +7,7 @@ import (
 
 var ErrSessionTerminated = errors.New("ezenki: session terminated")
 var ErrAPI = errors.New("ezenki: invalid local operation")
+var ErrSessionCancelling = errors.New("ezenki: session cancellation is awaiting acknowledgment")
 
 // ProtocolError reports a peer message that violates protocol state.
 type ProtocolError struct{ Reason string }

@@ -121,6 +121,37 @@ func (s *Session) receiveCancel(frame *Cancel) {
 		return
 	}
 	s.mu.Lock()
+	if sessionTarget, isSession := frame.Target.(*SessionTarget); isSession {
+		expected := uint16(0)
+		if s.haveRemoteSessionCancel {
+			expected = s.lastRemoteSessionCancel + 1
+		}
+		if s.haveRemoteSessionCancel && sessionTarget.CancelID == s.lastRemoteSessionCancel {
+			s.out <- outbound{frame: &CancelAcknowledged{Target: frame.Target}}
+			s.mu.Unlock()
+			return
+		}
+		if sessionTarget.CancelID != expected {
+			s.mu.Unlock()
+			s.terminate(&ProtocolError{Reason: "unexpected session cancellation ID"})
+			return
+		}
+		s.haveRemoteSessionCancel = true
+		s.lastRemoteSessionCancel = sessionTarget.CancelID
+		for id, r := range s.outgoing {
+			delete(s.outgoing, id)
+			s.retired[id] = true
+			r.finish(nil, ErrCancelled)
+		}
+		for id, r := range s.incoming {
+			delete(s.incoming, id)
+			s.cancelledIncoming[id] = true
+			r.finish(ErrCancelled)
+		}
+		s.out <- outbound{frame: &CancelAcknowledged{Target: frame.Target}}
+		s.mu.Unlock()
+		return
+	}
 	if s.remoteCancels[key] {
 		s.out <- outbound{frame: &CancelAcknowledged{Target: frame.Target}}
 		s.mu.Unlock()
@@ -168,6 +199,10 @@ func (s *Session) receiveCancelAck(frame *CancelAcknowledged) {
 		return
 	}
 	s.mu.Lock()
+	if sessionTarget, isSession := frame.Target.(*SessionTarget); isSession && s.localSessionCancel == nil && s.haveLocalSessionID && sessionTarget.CancelID == s.lastLocalSessionID {
+		s.mu.Unlock()
+		return
+	}
 	pc := s.pendingCancels[key]
 	if pc == nil {
 		if s.remoteCancels[key] {
@@ -184,5 +219,56 @@ func (s *Session) receiveCancelAck(frame *CancelAcknowledged) {
 		return
 	}
 	delete(s.pendingCancels, key)
+	if sessionTarget, isSession := frame.Target.(*SessionTarget); isSession {
+		s.localSessionCancel = nil
+		s.lastLocalSessionID = sessionTarget.CancelID
+		s.haveLocalSessionID = true
+		if s.localSessionDone != nil {
+			close(s.localSessionDone)
+			s.localSessionDone = nil
+		}
+	}
 	s.mu.Unlock()
+}
+
+// Cancel synchronizes a session-wide cancellation. Timing out the wait does not
+// undo the committed barrier or its retransmission.
+func (s *Session) Cancel(ctx context.Context) error {
+	s.mu.Lock()
+	if s.terminated {
+		s.mu.Unlock()
+		return s.Err()
+	}
+	if s.localSessionCancel == nil {
+		id := s.nextSessionCancelID
+		s.nextSessionCancelID++
+		target := &SessionTarget{CancelID: id}
+		key := sessionCancelKey(id)
+		pc := &pendingCancel{target: target, generation: uint64(time.Now().UnixNano())}
+		s.localSessionCancel = pc
+		s.pendingCancels[key] = pc
+		s.localSessionDone = make(chan struct{})
+		for rid, r := range s.outgoing {
+			delete(s.outgoing, rid)
+			s.retired[rid] = true
+			r.finish(nil, ErrCancelled)
+		}
+		for rid, r := range s.incoming {
+			delete(s.incoming, rid)
+			s.cancelledIncoming[rid] = true
+			r.finish(ErrCancelled)
+		}
+		s.out <- outbound{frame: &Cancel{Target: target}}
+		go s.retryCancel(key, pc)
+	}
+	done := s.localSessionDone
+	s.mu.Unlock()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-done:
+		return nil
+	case <-s.done:
+		return s.Err()
+	}
 }

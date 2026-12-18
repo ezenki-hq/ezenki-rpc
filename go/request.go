@@ -135,6 +135,9 @@ func (s *Session) StartRequest(ctx context.Context, payload []byte) (*OutgoingRe
 	if !s.started || s.terminated || s.closing {
 		return nil, ErrSessionTerminated
 	}
+	if s.localSessionCancel != nil {
+		return nil, ErrSessionCancelling
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -174,6 +177,9 @@ func (s *Session) Notify(ctx context.Context, payload []byte) error {
 	if !s.started || s.terminated || s.closing {
 		return ErrSessionTerminated
 	}
+	if s.localSessionCancel != nil {
+		return ErrSessionCancelling
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -187,6 +193,13 @@ func (s *Session) Notify(ctx context.Context, payload []byte) error {
 func (s *Session) receiveRequest(f *Request) {
 	s.mu.Lock()
 	if s.closing || s.terminated {
+		s.mu.Unlock()
+		return
+	}
+	if s.localSessionCancel != nil {
+		if !f.NoReplyOrStreams {
+			s.retired[f.RequestID] = true
+		}
 		s.mu.Unlock()
 		return
 	}
