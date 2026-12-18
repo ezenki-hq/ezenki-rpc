@@ -11,6 +11,7 @@ import (
 // SessionConfig controls protocol behavior independently of transport setup.
 type SessionConfig struct {
 	CancelRetryInterval time.Duration
+	HandleRequest       func(*IncomingRequest)
 }
 type outbound struct {
 	frame Frame
@@ -31,6 +32,10 @@ type Session struct {
 	closeOnce                    sync.Once
 	closeDone                    chan struct{}
 	closeErr                     error
+	nextID                       uint16
+	outgoing                     map[uint16]*OutgoingRequest
+	incoming                     map[uint16]*IncomingRequest
+	retired                      map[uint16]bool
 }
 
 // NewSession constructs a session around an application supplied transport.
@@ -45,7 +50,7 @@ func NewSession(transport Transport, config SessionConfig) (*Session, error) {
 		return nil, fmt.Errorf("%w: negative cancellation interval", ErrAPI)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Session{transport: transport, config: config, ctx: ctx, cancel: cancel, done: make(chan struct{}), out: make(chan outbound, 128), closeDone: make(chan struct{})}, nil
+	return &Session{transport: transport, config: config, ctx: ctx, cancel: cancel, done: make(chan struct{}), out: make(chan outbound, 128), closeDone: make(chan struct{}), outgoing: make(map[uint16]*OutgoingRequest), incoming: make(map[uint16]*IncomingRequest), retired: make(map[uint16]bool)}, nil
 }
 
 // Initiate prepares the transport and starts its reader and writer. Its
@@ -128,6 +133,10 @@ func (s *Session) reader() {
 				s.out <- outbound{frame: &Pong{HasID: f.HasID, ID: f.ID}}
 			}
 			s.mu.Unlock()
+		case *Request:
+			s.receiveRequest(f)
+		case *Reply:
+			s.receiveReply(f)
 		default:
 			s.terminate(&ProtocolError{Reason: fmt.Sprintf("unexpected %T before request support", frame)})
 			return
@@ -252,7 +261,16 @@ func (s *Session) terminate(cause error) {
 	_ = s.transport.Close()
 	s.finishClose(cause)
 }
-func (s *Session) failOperationsLocked(error) {}
+func (s *Session) failOperationsLocked(err error) {
+	for id, request := range s.outgoing {
+		request.finish(nil, err)
+		delete(s.outgoing, id)
+	}
+	for id, request := range s.incoming {
+		request.finish(err)
+		delete(s.incoming, id)
+	}
+}
 
 // Done closes when the session becomes terminal.
 func (s *Session) Done() <-chan struct{} { return s.done }
