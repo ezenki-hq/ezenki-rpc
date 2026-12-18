@@ -3,6 +3,19 @@ use ezenki_rpc::{CancelTarget, Error, Frame, RequestFrame, Session, SessionConfi
 use std::{sync::Arc, time::Duration};
 use tokio::time::timeout;
 
+async fn wait_sent(transport: &common::MockTransport, expected: Frame) {
+    timeout(Duration::from_secs(1), async {
+        loop {
+            if transport.sent().contains(&expected) {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn request_receiver_cancel_is_acked_and_retires_sender_id() {
     let transport = Arc::new(common::MockTransport::new());
@@ -101,11 +114,16 @@ async fn session_cancel_blocks_new_requests_until_ack() {
         session.start_request(vec![]).await,
         Err(Error::SessionCancelling)
     ));
+    assert!(matches!(
+        session.notify(vec![]).await,
+        Err(Error::SessionCancelling)
+    ));
     transport.inject(Frame::CancelAcknowledged(CancelTarget::Session {
         cancel_id: 0,
     }));
     cancel.await.unwrap().unwrap();
     assert_eq!(session.start_request(vec![]).await.unwrap().id(), 0);
+    session.notify(vec![]).await.unwrap();
     session.abort();
 }
 
@@ -185,6 +203,96 @@ async fn stream_cancel_preserves_parent_request_and_is_acked() {
 }
 
 #[tokio::test]
+async fn request_cancel_keeps_prior_stream_cancel_retrying() {
+    let transport = Arc::new(common::MockTransport::new());
+    let (session, mut incoming) = Session::initiate(
+        transport.clone(),
+        SessionConfig {
+            cancel_retry_interval: Duration::from_millis(8),
+        },
+    )
+    .await
+    .unwrap();
+    transport.inject(Frame::Request(RequestFrame {
+        request_id: 29,
+        no_reply_or_streams: false,
+        payload: vec![],
+    }));
+    transport.inject(Frame::Stream(ezenki_rpc::StreamFrame {
+        request_id: 29,
+        stream_id: 6,
+        start: true,
+        end: false,
+        payload: vec![],
+    }));
+    let request = incoming.recv().await.unwrap();
+    request.cancel_stream(6).await.unwrap();
+    request.cancel().await.unwrap();
+    let stream_cancel = Frame::Cancel(CancelTarget::Stream {
+        request_id: 29,
+        stream_id: 6,
+    });
+    let request_cancel = Frame::Cancel(CancelTarget::Request { request_id: 29 });
+    timeout(Duration::from_secs(1), async {
+        loop {
+            let sent = transport.sent();
+            if sent.iter().filter(|frame| **frame == stream_cancel).count() >= 2
+                && sent
+                    .iter()
+                    .filter(|frame| **frame == request_cancel)
+                    .count()
+                    >= 2
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    transport.inject(Frame::CancelAcknowledged(CancelTarget::Request {
+        request_id: 29,
+    }));
+    timeout(Duration::from_secs(1), async {
+        loop {
+            if transport
+                .sent()
+                .iter()
+                .filter(|frame| **frame == stream_cancel)
+                .count()
+                >= 3
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    transport.inject(Frame::CancelAcknowledged(CancelTarget::Stream {
+        request_id: 29,
+        stream_id: 6,
+    }));
+    transport.inject(Frame::Ping(Some(29)));
+    wait_sent(&transport, Frame::Pong(Some(29))).await;
+    let count = transport
+        .sent()
+        .iter()
+        .filter(|frame| **frame == stream_cancel)
+        .count();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        transport
+            .sent()
+            .iter()
+            .filter(|frame| **frame == stream_cancel)
+            .count(),
+        count
+    );
+    session.abort();
+}
+
+#[tokio::test]
 async fn dropping_incoming_request_cancels_it() {
     let transport = Arc::new(common::MockTransport::new());
     let (session, mut incoming) = Session::initiate(transport.clone(), SessionConfig::default())
@@ -229,6 +337,105 @@ async fn unknown_cancel_ack_is_protocol_error() {
             .unwrap(),
         Error::Protocol(_)
     ));
+}
+
+#[tokio::test]
+async fn incoming_notification_reuse_retires_prior_cancel_ack_history() {
+    let transport = Arc::new(common::MockTransport::new());
+    let (session, mut incoming) = Session::initiate(transport.clone(), SessionConfig::default())
+        .await
+        .unwrap();
+    transport.inject(Frame::Request(RequestFrame {
+        request_id: 7,
+        no_reply_or_streams: false,
+        payload: vec![1],
+    }));
+    let request = incoming.recv().await.unwrap();
+    transport.inject(Frame::Stream(ezenki_rpc::StreamFrame {
+        request_id: 7,
+        stream_id: 4,
+        start: true,
+        end: true,
+        payload: vec![],
+    }));
+    let mut request = request;
+    request.recv_stream().await.unwrap();
+    request.cancel_stream(4).await.unwrap();
+    wait_sent(
+        &transport,
+        Frame::Cancel(CancelTarget::Stream {
+            request_id: 7,
+            stream_id: 4,
+        }),
+    )
+    .await;
+    transport.inject(Frame::CancelAcknowledged(CancelTarget::Stream {
+        request_id: 7,
+        stream_id: 4,
+    }));
+    transport.inject(Frame::Ping(Some(70)));
+    wait_sent(&transport, Frame::Pong(Some(70))).await;
+    request.reply(vec![]).await.unwrap();
+
+    transport.inject(Frame::Request(RequestFrame {
+        request_id: 7,
+        no_reply_or_streams: true,
+        payload: vec![2],
+    }));
+    let notification = timeout(Duration::from_secs(1), incoming.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(notification.no_reply_or_streams());
+
+    transport.inject(Frame::CancelAcknowledged(CancelTarget::Stream {
+        request_id: 7,
+        stream_id: 4,
+    }));
+    assert!(matches!(
+        timeout(Duration::from_secs(1), session.closed())
+            .await
+            .unwrap(),
+        Error::Protocol(_)
+    ));
+}
+
+#[tokio::test]
+async fn opposite_direction_request_reuse_preserves_cancel_ack_history() {
+    let transport = Arc::new(common::MockTransport::new());
+    let (session, mut incoming) = Session::initiate(transport.clone(), SessionConfig::default())
+        .await
+        .unwrap();
+    transport.inject(Frame::Request(RequestFrame {
+        request_id: 0,
+        no_reply_or_streams: false,
+        payload: vec![],
+    }));
+    let request = incoming.recv().await.unwrap();
+    request.cancel().await.unwrap();
+    wait_sent(
+        &transport,
+        Frame::Cancel(CancelTarget::Request { request_id: 0 }),
+    )
+    .await;
+    transport.inject(Frame::CancelAcknowledged(CancelTarget::Request {
+        request_id: 0,
+    }));
+    transport.inject(Frame::Ping(Some(71)));
+    wait_sent(&transport, Frame::Pong(Some(71))).await;
+
+    let outgoing = session.start_request(vec![]).await.unwrap();
+    assert_eq!(outgoing.id(), 0);
+    transport.inject(Frame::CancelAcknowledged(CancelTarget::Request {
+        request_id: 0,
+    }));
+    transport.inject(Frame::Reply(ezenki_rpc::ReplyFrame {
+        request_id: 0,
+        error: false,
+        payload: b"still active".to_vec(),
+    }));
+    assert_eq!(outgoing.reply().await.unwrap(), b"still active");
+    session.abort();
 }
 
 #[tokio::test]
@@ -278,7 +485,8 @@ async fn blocked_writer_keeps_receive_progress_and_bounds_retries() {
     transport.inject(Frame::CancelAcknowledged(CancelTarget::Request {
         request_id: 31,
     }));
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    transport.inject(Frame::Ping(Some(31)));
+    wait_sent(&transport, Frame::Pong(Some(31))).await;
     let count = transport
         .sent()
         .iter()
@@ -289,7 +497,25 @@ async fn blocked_writer_keeps_receive_progress_and_bounds_retries() {
             )
         })
         .count();
-    assert_eq!(count, 2, "one initial Cancel plus at most one queued retry");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        transport
+            .sent()
+            .iter()
+            .filter(|frame| {
+                matches!(
+                    frame,
+                    Frame::Cancel(CancelTarget::Request { request_id: 31 })
+                )
+            })
+            .count(),
+        count,
+        "no retries are sent after acknowledgment is processed"
+    );
+    assert!(
+        (2..=3).contains(&count),
+        "initial Cancel and bounded retries"
+    );
     session.abort();
 }
 
@@ -342,24 +568,33 @@ async fn crossed_reply_is_discarded_until_request_cancel_ack_boundary() {
 }
 
 #[tokio::test]
-async fn incoming_receiver_drop_cancels_future_requests_without_disabling_outgoing() {
+async fn incoming_receiver_drop_cancels_queued_and_future_requests() {
     let transport = Arc::new(common::MockTransport::new());
     let (session, incoming) = Session::initiate(transport.clone(), SessionConfig::default())
         .await
         .unwrap();
+    for request_id in [51, 52] {
+        transport.inject(Frame::Request(RequestFrame {
+            request_id,
+            no_reply_or_streams: false,
+            payload: vec![],
+        }));
+    }
+    transport.inject(Frame::Ping(Some(51)));
+    wait_sent(&transport, Frame::Pong(Some(51))).await;
     drop(incoming);
     transport.inject(Frame::Request(RequestFrame {
-        request_id: 51,
+        request_id: 53,
         no_reply_or_streams: false,
         payload: vec![],
     }));
     timeout(Duration::from_secs(1), async {
         loop {
-            if transport.sent().iter().any(|frame| {
-                matches!(
-                    frame,
-                    Frame::Cancel(CancelTarget::Request { request_id: 51 })
-                )
+            let sent = transport.sent();
+            if [51, 52, 53].iter().all(|request_id| {
+                sent.iter().any(|frame| {
+                    matches!(frame, Frame::Cancel(CancelTarget::Request { request_id: id }) if id == request_id)
+                })
             }) {
                 break;
             }

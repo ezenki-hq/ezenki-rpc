@@ -49,7 +49,7 @@ pub(super) async fn run(
             }
             if let Err(error) = result {
                 if is_close {
-                    let _ = writer_terminal.send(Some(error.clone()));
+                    publish_terminal(&writer_terminal, error.clone());
                 }
                 let _ = writer_events.send(IoEvent::Failed(error));
                 return;
@@ -116,10 +116,10 @@ pub(super) async fn run(
                     if done.is_closed() { continue; }
                     if local_barrier.is_some() { let _=done.send(Err(Error::SessionCancelling)); continue; }
                     let Some(id) = allocate_id(&mut next, &pending, &retired_outgoing) else { let _=done.send(Err(Error::RequestIdsExhausted)); continue; };
+                    let Some(generation) = take_generation(&mut next_outgoing_generation) else { let _=done.send(Err(Error::RequestIdsExhausted)); continue; };
                     completed_outgoing.remove(&id);
                     seen_remote_cancels.retain(|target| !matches!(target, CancelTarget::Request{request_id} | CancelTarget::Stream{request_id,..} if *request_id==id));
-                    completed_cancel_acks.retain(|target| !matches!(target, CancelTarget::Request{request_id} | CancelTarget::Stream{request_id,..} if *request_id==id));
-                    let generation=next_outgoing_generation; next_outgoing_generation=next_outgoing_generation.wrapping_add(1); outgoing_generations.insert(id,generation);
+                    outgoing_generations.insert(id,generation);
                     let (reply_tx, reply_rx) = watch::channel(None); pending.insert(id, reply_tx); outgoing_streams.insert(id, HashMap::new());
                     if out_tx.send((Frame::Request(RequestFrame { request_id:id, no_reply_or_streams:false, payload }), None, None)).is_err() {
                         let _ = done.send(Err(Error::Closed { frame:None, cause:None }));
@@ -129,6 +129,8 @@ pub(super) async fn run(
                     if done.is_closed() { continue; }
                     if local_barrier.is_some() { let _=done.send(Err(Error::SessionCancelling)); continue; }
                     let Some(id) = allocate_id(&mut next, &pending, &retired_outgoing) else { let _=done.send(Err(Error::RequestIdsExhausted)); continue; };
+                    completed_outgoing.remove(&id);
+                    seen_remote_cancels.retain(|target| !matches!(target, CancelTarget::Request{request_id} | CancelTarget::Stream{request_id,..} if *request_id==id));
                     let result = out_tx.send((Frame::Request(RequestFrame { request_id:id, no_reply_or_streams:true, payload }), None, None)).map_err(|_| Error::Closed {frame:None,cause:None});
                     let _ = done.send(result);
                 }
@@ -220,12 +222,12 @@ pub(super) async fn run(
                     for (_, waiter) in pings.drain() { let _ = waiter.send(Err(closed.clone())); }
                     if let Some((_, waiters)) = local_barrier.take() { for waiter in waiters { let _ = waiter.send(Err(closed.clone())); } }
                     outgoing_streams.clear(); pending_cancels.clear(); retry_active.lock().unwrap().clear(); retry_queued.lock().unwrap().clear();
-                    let _ = terminal.send(Some(closed));
+                    publish_terminal(&terminal, closed);
                     let _ = out_tx.send((Frame::Close(frame), Some(done), None));
                     return;
                 }
                 Some(Command::Abort) | None => {
-                    let _ = transport.close(); let _ = terminal.send(Some(Error::Closed {frame:None,cause:None})); return;
+                    let _ = transport.close(); publish_terminal(&terminal, Error::Closed {frame:None,cause:None}); return;
                 }
             },
             _ = retry.tick() => {
@@ -238,9 +240,7 @@ pub(super) async fn run(
                 Some(IoEvent::Frame(Frame::Reply(reply))) => {
                     if local_barrier.is_some() { continue; }
                     let request_target=CancelTarget::Request{request_id:reply.request_id};
-                    if discard_allowances.contains(&request_target)
-                        || discard_allowances.iter().any(|target| matches!(target, CancelTarget::Stream{request_id,..} if *request_id==reply.request_id))
-                        || remote_cancel_allowance.contains(&request_target) { continue; }
+                    if remote_cancel_allowance.contains(&request_target) { continue; }
                     if let Some(states)=outgoing_streams.get(&reply.request_id) { if states.values().any(|ended| !ended) { terminate(&transport,&terminal,Error::Protocol(crate::ProtocolError{reason:"Reply while Stream active".into()}),&mut pending, &mut active_incoming, &mut pings, &mut local_barrier); return; } }
                     if let Some(waiter) = pending.remove(&reply.request_id) { outgoing_streams.remove(&reply.request_id); completed_outgoing.insert(reply.request_id); let _ = waiter.send_replace(Some(Ok(reply))); }
                     else { terminate(&transport, &terminal, Error::Protocol(crate::ProtocolError {reason:"Reply for unknown Request".into()}), &mut pending, &mut active_incoming, &mut pings, &mut local_barrier); return; }
@@ -248,20 +248,22 @@ pub(super) async fn run(
                 Some(IoEvent::Frame(Frame::Request(request))) => {
                     if local_barrier.is_some() { if !request.no_reply_or_streams { retired_incoming.insert(request.request_id); } continue; }
                     if retired_incoming.contains(&request.request_id) { terminate(&transport,&terminal,Error::Protocol(crate::ProtocolError{reason:"Request ID was retired".into()}),&mut pending,&mut active_incoming,&mut pings,&mut local_barrier); return; }
+                    if active_incoming.contains_key(&request.request_id) { terminate(&transport, &terminal, Error::Protocol(crate::ProtocolError {reason:"Request ID already active".into()}), &mut pending, &mut active_incoming, &mut pings, &mut local_barrier); return; }
+                    completed_cancel_acks.retain(|target| !matches!(target, CancelTarget::Request{request_id} | CancelTarget::Stream{request_id,..} if *request_id==request.request_id));
+                    cancelled_incoming_streams.retain(|target| !matches!(target, CancelTarget::Stream{request_id,..} if *request_id==request.request_id));
                     if request.no_reply_or_streams {
-                        let generation=next_incoming_generation; next_incoming_generation=next_incoming_generation.wrapping_add(1);
                         let (finished_tx, finished_rx)=watch::channel(Some(Ok(()))); drop(finished_tx);
                         let streams=StreamQueue::default(); streams.close();
-                        let notification=IncomingRequest { id:request.request_id, generation, payload:request.payload, no_reply_or_streams:true, finished:finished_rx, session_tx:command_tx.clone(), streams, terminal:terminal.subscribe(), owner:None };
+                        let notification=IncomingRequest { id:request.request_id, generation:0, payload:request.payload, no_reply_or_streams:true, finished:finished_rx, session_tx:command_tx.clone(), streams, terminal:terminal.subscribe(), owner:None };
                         let _=incoming.push(notification);
                         continue;
                     }
-                    if active_incoming.contains_key(&request.request_id) { terminate(&transport, &terminal, Error::Protocol(crate::ProtocolError {reason:"Request ID already active".into()}), &mut pending, &mut active_incoming, &mut pings, &mut local_barrier); return; }
-                    seen_remote_cancels.retain(|target| !matches!(target, CancelTarget::Request{request_id} | CancelTarget::Stream{request_id,..} if *request_id==request.request_id));
-                    completed_cancel_acks.retain(|target| !matches!(target, CancelTarget::Request{request_id} | CancelTarget::Stream{request_id,..} if *request_id==request.request_id));
-                    cancelled_incoming_streams.retain(|target| !matches!(target, CancelTarget::Stream{request_id,..} if *request_id==request.request_id));
                     let stream_queue=StreamQueue::default();
-                    let generation=next_incoming_generation; next_incoming_generation=next_incoming_generation.wrapping_add(1); incoming_generations.insert(request.request_id,generation);
+                    let Some(generation) = take_generation(&mut next_incoming_generation) else {
+                        terminate(&transport, &terminal, Error::RequestIdsExhausted, &mut pending, &mut active_incoming, &mut pings, &mut local_barrier);
+                        return;
+                    };
+                    incoming_generations.insert(request.request_id,generation);
                     let (finished_tx, finished_rx)=watch::channel(None);
                     active_incoming.insert(request.request_id,(stream_queue.clone(),HashMap::new(),finished_tx));
                     if !incoming.push(IncomingRequest {id:request.request_id, generation, payload:request.payload, no_reply_or_streams:false, finished:finished_rx, session_tx:command_tx.clone(), streams:stream_queue, terminal:terminal.subscribe(), owner:None}) {
@@ -346,7 +348,7 @@ pub(super) async fn run(
                 Some(IoEvent::Frame(Frame::Close(frame))) => { terminate(&transport,&terminal,Error::Closed{frame:Some(frame),cause:None},&mut pending, &mut active_incoming, &mut pings, &mut local_barrier); return; }
                 Some(IoEvent::Failed(error)) => { terminate(&transport,&terminal,error,&mut pending, &mut active_incoming, &mut pings, &mut local_barrier); return; }
                 Some(IoEvent::AckSent(target)) => { remote_cancel_allowance.remove(&target); }
-                Some(IoEvent::LocalClosed) => { let _ = terminal.send(Some(Error::Closed{frame:None,cause:None})); return; }
+                Some(IoEvent::LocalClosed) => { publish_terminal(&terminal, Error::Closed{frame:None,cause:None}); return; }
                 None => { terminate(&transport,&terminal,Error::Closed{frame:None,cause:None},&mut pending, &mut active_incoming, &mut pings, &mut local_barrier); return; }
             }
         }
@@ -383,21 +385,47 @@ fn terminate(
             let _ = waiter.send(Err(error.clone()));
         }
     }
-    let _ = terminal.send(Some(error));
+    publish_terminal(terminal, error);
     let _ = transport.close();
+}
+
+fn publish_terminal(terminal: &watch::Sender<Option<Error>>, error: Error) {
+    terminal.send_if_modified(|current| {
+        if current.is_none() {
+            *current = Some(error);
+            true
+        } else {
+            false
+        }
+    });
 }
 
 fn next_session_cancel_id(current: u16) -> u16 {
     current.wrapping_add(1)
 }
 
+fn take_generation(next: &mut u64) -> Option<u64> {
+    let following = next.checked_add(1)?;
+    let generation = *next;
+    *next = following;
+    Some(generation)
+}
+
 #[cfg(test)]
 mod sequence_tests {
-    use super::next_session_cancel_id;
+    use super::{next_session_cancel_id, take_generation};
 
     #[test]
     fn session_cancel_sequence_wraps_at_u16_boundary() {
         assert_eq!(next_session_cancel_id(0), 1);
         assert_eq!(next_session_cancel_id(u16::MAX), 0);
+    }
+
+    #[test]
+    fn request_generations_exhaust_instead_of_wrapping() {
+        let mut next = u64::MAX - 1;
+        assert_eq!(take_generation(&mut next), Some(u64::MAX - 1));
+        assert_eq!(take_generation(&mut next), None);
+        assert_eq!(next, u64::MAX);
     }
 }

@@ -372,6 +372,9 @@ impl IncomingRequest {
     }
     /// Receive the next incoming stream chunk.
     pub async fn recv_stream(&mut self) -> Result<StreamChunk, Error> {
+        if self.no_reply_or_streams {
+            return Err(Error::InvalidOperation("notification has no streams"));
+        }
         match self.streams.recv().await {
             Err(Error::Closed { .. }) => match self.finished.borrow().clone() {
                 Some(Err(error)) => Err(error),
@@ -441,5 +444,22 @@ mod allocator_tests {
         retired.extend(2..=u16::MAX);
         retired.insert(1);
         assert_eq!(allocate_id(&mut next, &pending, &retired), None);
+    }
+
+    #[test]
+    fn allocator_uses_every_id_once_before_exhaustion() {
+        let mut next = 0u16;
+        let mut active: HashMap<u16, ReplyWaiter> = HashMap::new();
+        let retired = std::collections::HashSet::new();
+        for expected in 0..=u16::MAX {
+            let id = allocate_id(&mut next, &active, &retired).unwrap();
+            assert_eq!(id, expected);
+            let (sender, receiver) = watch::channel(None);
+            active.insert(id, sender);
+            drop(receiver);
+        }
+        assert_eq!(allocate_id(&mut next, &active, &retired), None);
+        active.remove(&1234);
+        assert_eq!(allocate_id(&mut next, &active, &retired), Some(1234));
     }
 }

@@ -55,6 +55,49 @@ async fn unmatched_pong_is_a_protocol_error() {
 }
 
 #[tokio::test]
+async fn receive_failure_releases_pending_ping_and_reply_waiters() {
+    let transport = std::sync::Arc::new(common::MockTransport::new());
+    let (session, _) = Session::initiate(transport.clone(), SessionConfig::default())
+        .await
+        .unwrap();
+    let outgoing = session.start_request(vec![]).await.unwrap();
+    let reply_wait = tokio::spawn(async move { outgoing.reply().await });
+    let caller = session.clone();
+    let ping_wait = tokio::spawn(async move { caller.ping(Some(27)).await });
+    timeout(Duration::from_secs(1), async {
+        loop {
+            if transport.sent().contains(&Frame::Ping(Some(27))) {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    transport.fail_receive(std::io::ErrorKind::ConnectionReset);
+    assert!(matches!(
+        timeout(Duration::from_secs(1), reply_wait)
+            .await
+            .unwrap()
+            .unwrap(),
+        Err(Error::Transport {
+            operation: ezenki_rpc::TransportOperation::Receive,
+            ..
+        })
+    ));
+    assert!(matches!(
+        timeout(Duration::from_secs(1), ping_wait)
+            .await
+            .unwrap()
+            .unwrap(),
+        Err(Error::Transport {
+            operation: ezenki_rpc::TransportOperation::Receive,
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
 async fn dropped_ping_wait_keeps_identifier_reserved_until_pong() {
     let transport = Arc::new(common::MockTransport::new());
     let (session, _) = Session::initiate(transport.clone(), SessionConfig::default())

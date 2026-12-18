@@ -4,6 +4,34 @@ use std::{error::Error as StdError, sync::Arc, time::Duration};
 use tokio::time::timeout;
 
 #[tokio::test]
+async fn initiation_calls_adapter_once_without_sending_protocol_frames() {
+    let transport = Arc::new(common::MockTransport::new());
+    let (session, _incoming) = Session::initiate(transport.clone(), SessionConfig::default())
+        .await
+        .unwrap();
+    assert_eq!(transport.initiate_count(), 1);
+    assert!(transport.sent().is_empty());
+    session.abort();
+}
+
+#[tokio::test]
+async fn zero_cancel_retry_interval_is_rejected_before_initiation() {
+    let transport = Arc::new(common::MockTransport::new());
+    assert!(matches!(
+        Session::initiate(
+            transport.clone(),
+            SessionConfig {
+                cancel_retry_interval: Duration::ZERO,
+            },
+        )
+        .await,
+        Err(Error::InvalidOperation(_))
+    ));
+    assert_eq!(transport.initiate_count(), 0);
+    assert_eq!(transport.close_count(), 0);
+}
+
+#[tokio::test]
 async fn initiation_failure_preserves_source_and_closes_transport() {
     let transport = Arc::new(common::MockTransport::new());
     transport.fail_initiate(std::io::ErrorKind::ConnectionRefused);
@@ -12,7 +40,7 @@ async fn initiation_failure_preserves_source_and_closes_transport() {
         Err(error) => error,
     };
     assert!(matches!(
-        error,
+        &error,
         Error::Transport {
             operation: TransportOperation::Initiate,
             ..
@@ -98,6 +126,48 @@ async fn graceful_close_sends_final_frame_and_closes_transport() {
 }
 
 #[tokio::test]
+async fn dropped_close_wait_keeps_final_frame_after_started_send() {
+    let transport = Arc::new(common::MockTransport::new());
+    transport.block_sends();
+    let (session, _) = Session::initiate(transport.clone(), SessionConfig::default())
+        .await
+        .unwrap();
+    session.notify(vec![1]).await.unwrap();
+    transport.wait_send_started().await;
+    let close_frame = CloseFrame {
+        code: 0,
+        error: false,
+        payload: b"last".to_vec(),
+    };
+    let expected_close = close_frame.clone();
+    let closer = session.clone();
+    let close_wait = tokio::spawn(async move { closer.close(close_frame.clone()).await });
+    assert!(matches!(
+        timeout(Duration::from_secs(1), session.closed())
+            .await
+            .unwrap(),
+        Error::Closed { frame: Some(_), .. }
+    ));
+    close_wait.abort();
+    assert!(transport.sent().is_empty());
+    transport.release_sends();
+    timeout(Duration::from_secs(1), async {
+        loop {
+            if transport.close_count() == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let sent = transport.sent();
+    assert!(
+        matches!(sent.as_slice(), [ezenki_rpc::Frame::Request(_), ezenki_rpc::Frame::Close(frame)] if frame == &expected_close)
+    );
+}
+
+#[tokio::test]
 async fn dropping_pending_initiation_closes_transport() {
     let transport = Arc::new(common::MockTransport::new());
     transport.block_initiation();
@@ -125,6 +195,45 @@ async fn last_request_handle_keeps_session_alive_until_dropped() {
     assert_eq!(transport.close_count(), 0);
     drop(request);
     assert_eq!(transport.close_count(), 1);
+}
+
+#[tokio::test]
+async fn queued_incoming_records_do_not_keep_session_owner_alive() {
+    let transport = Arc::new(common::MockTransport::new());
+    let (session, incoming) = Session::initiate(transport.clone(), SessionConfig::default())
+        .await
+        .unwrap();
+    transport.inject(ezenki_rpc::Frame::Request(ezenki_rpc::RequestFrame {
+        request_id: 45,
+        no_reply_or_streams: false,
+        payload: vec![],
+    }));
+    transport.inject(ezenki_rpc::Frame::Ping(Some(45)));
+    timeout(Duration::from_secs(1), async {
+        loop {
+            if transport
+                .sent()
+                .contains(&ezenki_rpc::Frame::Pong(Some(45)))
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(session);
+    drop(incoming);
+    timeout(Duration::from_secs(1), async {
+        loop {
+            if transport.close_count() == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -173,19 +282,43 @@ async fn close_operation_failure_is_returned() {
         .await
         .unwrap();
     transport.fail_close(std::io::ErrorKind::PermissionDenied);
+    let error = session
+        .close(CloseFrame {
+            code: 1,
+            error: false,
+            payload: vec![],
+        })
+        .await
+        .unwrap_err();
     assert!(matches!(
-        session
-            .close(CloseFrame {
-                code: 1,
-                error: false,
-                payload: vec![]
-            })
-            .await,
-        Err(Error::Transport {
+        error,
+        Error::Transport {
             operation: TransportOperation::Close,
             ..
-        })
+        }
     ));
+    assert_eq!(
+        error
+            .source()
+            .unwrap()
+            .source()
+            .unwrap()
+            .downcast_ref::<std::io::Error>()
+            .unwrap()
+            .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    for _ in 0..2 {
+        assert!(matches!(
+            timeout(Duration::from_secs(1), session.closed())
+                .await
+                .unwrap(),
+            Error::Closed {
+                frame: Some(_),
+                cause: None
+            }
+        ));
+    }
 }
 
 #[tokio::test]

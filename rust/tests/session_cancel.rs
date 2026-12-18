@@ -22,6 +22,13 @@ async fn local_barrier_retires_in_flight_request_ids() {
     let (session, mut incoming) = Session::initiate(transport.clone(), SessionConfig::default())
         .await
         .unwrap();
+    let outgoing = session.start_request(vec![1]).await.unwrap();
+    transport.inject(Frame::Request(RequestFrame {
+        request_id: 23,
+        no_reply_or_streams: false,
+        payload: vec![2],
+    }));
+    let incoming_operation = incoming.recv().await.unwrap();
     let caller = session.clone();
     let cancel = tokio::spawn(async move { caller.cancel().await });
     wait_sent(
@@ -38,6 +45,12 @@ async fn local_barrier_retires_in_flight_request_ids() {
         cancel_id: 0,
     }));
     cancel.await.unwrap().unwrap();
+    assert!(matches!(outgoing.reply().await, Err(Error::Cancelled)));
+    assert!(matches!(
+        incoming_operation.finished().await,
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(session.start_request(vec![]).await.unwrap().id(), 1);
     transport.inject(Frame::Request(RequestFrame {
         request_id: 22,
         no_reply_or_streams: false,
@@ -88,6 +101,133 @@ async fn duplicate_remote_session_cancel_does_not_cancel_new_request() {
 }
 
 #[tokio::test]
+async fn remote_session_cancel_terminates_both_directions_and_keeps_session_usable() {
+    let transport = Arc::new(common::MockTransport::new());
+    let (session, mut incoming) = Session::initiate(transport.clone(), SessionConfig::default())
+        .await
+        .unwrap();
+    let outgoing = session.start_request(vec![1]).await.unwrap();
+    transport.inject(Frame::Request(RequestFrame {
+        request_id: 24,
+        no_reply_or_streams: false,
+        payload: vec![2],
+    }));
+    let incoming_operation = incoming.recv().await.unwrap();
+    transport.inject(Frame::Cancel(CancelTarget::Session { cancel_id: 0 }));
+    wait_sent(
+        &transport,
+        Frame::CancelAcknowledged(CancelTarget::Session { cancel_id: 0 }),
+    )
+    .await;
+    assert!(matches!(outgoing.reply().await, Err(Error::Cancelled)));
+    assert!(matches!(
+        incoming_operation.finished().await,
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(session.start_request(vec![]).await.unwrap().id(), 1);
+    session.abort();
+}
+
+#[tokio::test]
+async fn remote_cancel_ack_precedes_new_local_request() {
+    let transport = Arc::new(common::MockTransport::new());
+    let (session, mut incoming) = Session::initiate(transport.clone(), SessionConfig::default())
+        .await
+        .unwrap();
+    transport.inject(Frame::Cancel(CancelTarget::Session { cancel_id: 0 }));
+    transport.inject(Frame::Request(RequestFrame {
+        request_id: 18,
+        no_reply_or_streams: false,
+        payload: vec![],
+    }));
+    let _request = timeout(Duration::from_secs(1), incoming.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let outgoing = session.start_request(vec![]).await.unwrap();
+    assert_eq!(outgoing.id(), 0);
+    wait_sent(
+        &transport,
+        Frame::Request(RequestFrame {
+            request_id: 0,
+            no_reply_or_streams: false,
+            payload: vec![],
+        }),
+    )
+    .await;
+    let sent = transport.sent();
+    let ack_position = sent
+        .iter()
+        .position(|frame| {
+            *frame == Frame::CancelAcknowledged(CancelTarget::Session { cancel_id: 0 })
+        })
+        .unwrap();
+    let request_position = sent
+        .iter()
+        .position(|frame| {
+            *frame
+                == Frame::Request(RequestFrame {
+                    request_id: 0,
+                    no_reply_or_streams: false,
+                    payload: vec![],
+                })
+        })
+        .unwrap();
+    assert!(ack_position < request_position);
+    session.abort();
+}
+
+#[tokio::test]
+async fn remote_session_cancel_closes_old_stream_discard_boundary_but_keeps_ack_history() {
+    let transport = Arc::new(common::MockTransport::new());
+    let (session, mut incoming) = Session::initiate(transport.clone(), SessionConfig::default())
+        .await
+        .unwrap();
+    transport.inject(Frame::Request(RequestFrame {
+        request_id: 30,
+        no_reply_or_streams: false,
+        payload: vec![],
+    }));
+    transport.inject(Frame::Stream(ezenki_rpc::StreamFrame {
+        request_id: 30,
+        stream_id: 3,
+        start: true,
+        end: false,
+        payload: vec![1],
+    }));
+    let request = incoming.recv().await.unwrap();
+    request.cancel_stream(3).await.unwrap();
+    let target = CancelTarget::Stream {
+        request_id: 30,
+        stream_id: 3,
+    };
+    wait_sent(&transport, Frame::Cancel(target)).await;
+
+    transport.inject(Frame::Cancel(CancelTarget::Session { cancel_id: 0 }));
+    wait_sent(
+        &transport,
+        Frame::CancelAcknowledged(CancelTarget::Session { cancel_id: 0 }),
+    )
+    .await;
+    transport.inject(Frame::CancelAcknowledged(target));
+    transport.inject(Frame::Ping(Some(30)));
+    wait_sent(&transport, Frame::Pong(Some(30))).await;
+    transport.inject(Frame::Stream(ezenki_rpc::StreamFrame {
+        request_id: 30,
+        stream_id: 3,
+        start: false,
+        end: true,
+        payload: vec![2],
+    }));
+    assert!(matches!(
+        timeout(Duration::from_secs(1), session.closed())
+            .await
+            .unwrap(),
+        Error::Protocol(_)
+    ));
+}
+
+#[tokio::test]
 async fn invalid_session_cancel_sequence_is_protocol_error() {
     let transport = Arc::new(common::MockTransport::new());
     let (session, _) = Session::initiate(transport.clone(), SessionConfig::default())
@@ -104,25 +244,42 @@ async fn invalid_session_cancel_sequence_is_protocol_error() {
 
 #[tokio::test]
 async fn simultaneous_local_barriers_ack_independently() {
-    let (left_transport, right_transport) = common::PairTransport::pair();
-    let (left, _) = Session::initiate(left_transport, SessionConfig::default())
+    let left_transport = Arc::new(common::MockTransport::new());
+    let right_transport = Arc::new(common::MockTransport::new());
+    let (left, _) = Session::initiate(left_transport.clone(), SessionConfig::default())
         .await
         .unwrap();
-    let (right, _) = Session::initiate(right_transport, SessionConfig::default())
+    let (right, _) = Session::initiate(right_transport.clone(), SessionConfig::default())
         .await
         .unwrap();
     let l = left.clone();
     let r = right.clone();
     let lc = tokio::spawn(async move { l.cancel().await });
     let rc = tokio::spawn(async move { r.cancel().await });
-    timeout(Duration::from_secs(1), async {
-        lc.await.unwrap().unwrap();
-        rc.await.unwrap().unwrap();
-    })
-    .await
-    .unwrap();
-    left.start_request(vec![]).await.unwrap();
-    right.start_request(vec![]).await.unwrap();
+    wait_sent(
+        &left_transport,
+        Frame::Cancel(CancelTarget::Session { cancel_id: 0 }),
+    )
+    .await;
+    wait_sent(
+        &right_transport,
+        Frame::Cancel(CancelTarget::Session { cancel_id: 0 }),
+    )
+    .await;
+    left_transport.inject(Frame::CancelAcknowledged(CancelTarget::Session {
+        cancel_id: 0,
+    }));
+    lc.await.unwrap().unwrap();
+    assert_eq!(left.start_request(vec![]).await.unwrap().id(), 0);
+    assert!(matches!(
+        right.start_request(vec![]).await,
+        Err(Error::SessionCancelling)
+    ));
+    right_transport.inject(Frame::CancelAcknowledged(CancelTarget::Session {
+        cancel_id: 0,
+    }));
+    rc.await.unwrap().unwrap();
+    assert_eq!(right.start_request(vec![]).await.unwrap().id(), 0);
     left.abort();
     right.abort();
 }

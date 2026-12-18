@@ -32,6 +32,25 @@ async fn peers_can_make_simultaneous_requests_with_equal_ids() {
     b.abort();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn symmetric_request_reply_runs_on_multithread_runtime() {
+    let (ta, tb) = common::PairTransport::pair();
+    let (a, _) = Session::initiate(ta, SessionConfig::default())
+        .await
+        .unwrap();
+    let (b, mut incoming) = Session::initiate(tb, SessionConfig::default())
+        .await
+        .unwrap();
+    let caller = tokio::spawn(async move { a.call(b"multithread".to_vec()).await });
+    let request = timeout(Duration::from_secs(1), incoming.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    request.reply(b"ok".to_vec()).await.unwrap();
+    assert_eq!(caller.await.unwrap().unwrap(), b"ok");
+    b.abort();
+}
+
 #[tokio::test]
 async fn application_error_reply_keeps_payload() {
     let (ta, tb) = common::PairTransport::pair();
@@ -133,11 +152,23 @@ async fn notifications_are_delivered_without_request_lifecycle() {
         no_reply_or_streams: true,
         payload: b"notice".to_vec(),
     }));
-    let notification = incoming.recv().await.unwrap();
+    let mut notification = incoming.recv().await.unwrap();
     assert!(notification.no_reply_or_streams());
     assert_eq!(notification.payload(), b"notice");
     assert!(matches!(
         notification.reply(vec![]).await,
+        Err(Error::InvalidOperation(_))
+    ));
+    assert!(matches!(
+        notification.recv_stream().await,
+        Err(Error::InvalidOperation(_))
+    ));
+    assert!(matches!(
+        notification.cancel().await,
+        Err(Error::InvalidOperation(_))
+    ));
+    assert!(matches!(
+        notification.cancel_stream(1).await,
         Err(Error::InvalidOperation(_))
     ));
     assert!(notification.finished().await.is_ok());
@@ -146,6 +177,132 @@ async fn notifications_are_delivered_without_request_lifecycle() {
         frame,
         ezenki_rpc::Frame::Cancel(_) | ezenki_rpc::Frame::Reply(_)
     )));
+    session.abort();
+}
+
+#[tokio::test]
+async fn notification_id_can_overlap_opposite_direction_request() {
+    let transport = std::sync::Arc::new(common::MockTransport::new());
+    let (session, mut incoming) = Session::initiate(transport.clone(), SessionConfig::default())
+        .await
+        .unwrap();
+    let outgoing = session.start_request(b"outgoing".to_vec()).await.unwrap();
+    assert_eq!(outgoing.id(), 0);
+    transport.inject(ezenki_rpc::Frame::Request(ezenki_rpc::RequestFrame {
+        request_id: 0,
+        no_reply_or_streams: true,
+        payload: b"incoming notification".to_vec(),
+    }));
+    let notification = incoming.recv().await.unwrap();
+    assert_eq!(notification.payload(), b"incoming notification");
+    assert!(notification.no_reply_or_streams());
+    transport.inject(ezenki_rpc::Frame::Reply(ezenki_rpc::ReplyFrame {
+        request_id: 0,
+        error: false,
+        payload: b"reply".to_vec(),
+    }));
+    assert_eq!(outgoing.reply().await.unwrap(), b"reply");
+    session.abort();
+}
+
+#[tokio::test]
+async fn incoming_cancel_does_not_discard_opposite_direction_reply() {
+    let transport = std::sync::Arc::new(common::MockTransport::new());
+    let (session, mut incoming) = Session::initiate(transport.clone(), SessionConfig::default())
+        .await
+        .unwrap();
+    let outgoing = session.start_request(vec![]).await.unwrap();
+    assert_eq!(outgoing.id(), 0);
+    transport.inject(ezenki_rpc::Frame::Request(ezenki_rpc::RequestFrame {
+        request_id: 0,
+        no_reply_or_streams: false,
+        payload: vec![],
+    }));
+    let request = incoming.recv().await.unwrap();
+    request.cancel().await.unwrap();
+    timeout(Duration::from_secs(1), async {
+        loop {
+            if transport.sent().contains(&ezenki_rpc::Frame::Cancel(
+                ezenki_rpc::CancelTarget::Request { request_id: 0 },
+            )) {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    transport.inject(ezenki_rpc::Frame::Reply(ezenki_rpc::ReplyFrame {
+        request_id: 0,
+        error: false,
+        payload: b"opposite direction".to_vec(),
+    }));
+    assert_eq!(
+        timeout(Duration::from_secs(1), outgoing.reply())
+            .await
+            .unwrap()
+            .unwrap(),
+        b"opposite direction"
+    );
+    transport.inject(ezenki_rpc::Frame::CancelAcknowledged(
+        ezenki_rpc::CancelTarget::Request { request_id: 0 },
+    ));
+    session.abort();
+}
+
+#[tokio::test]
+async fn duplicate_active_notification_id_is_a_protocol_error() {
+    for second_is_notification in [false, true] {
+        let transport = std::sync::Arc::new(common::MockTransport::new());
+        let (session, mut incoming) =
+            Session::initiate(transport.clone(), SessionConfig::default())
+                .await
+                .unwrap();
+        transport.inject(ezenki_rpc::Frame::Request(ezenki_rpc::RequestFrame {
+            request_id: 9,
+            no_reply_or_streams: false,
+            payload: vec![],
+        }));
+        let _active = incoming.recv().await.unwrap();
+        transport.inject(ezenki_rpc::Frame::Request(ezenki_rpc::RequestFrame {
+            request_id: 9,
+            no_reply_or_streams: second_is_notification,
+            payload: vec![],
+        }));
+        assert!(matches!(
+            timeout(Duration::from_secs(1), session.closed())
+                .await
+                .unwrap(),
+            Error::Protocol(_)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn cancelled_incoming_receive_keeps_the_next_request() {
+    let transport = std::sync::Arc::new(common::MockTransport::new());
+    let (session, mut incoming) = Session::initiate(transport.clone(), SessionConfig::default())
+        .await
+        .unwrap();
+    {
+        let receive = incoming.recv();
+        tokio::pin!(receive);
+        tokio::select! {
+            _result = &mut receive => panic!("unexpected receive result"),
+            _ = tokio::task::yield_now() => {},
+        }
+    }
+    transport.inject(ezenki_rpc::Frame::Request(ezenki_rpc::RequestFrame {
+        request_id: 11,
+        no_reply_or_streams: false,
+        payload: b"retained".to_vec(),
+    }));
+    let request = timeout(Duration::from_secs(1), incoming.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(request.payload(), b"retained");
+    request.reply(vec![]).await.unwrap();
     session.abort();
 }
 
@@ -190,6 +347,32 @@ async fn unmatched_reply_is_a_protocol_error() {
     }));
     assert!(matches!(
         tokio::time::timeout(std::time::Duration::from_secs(1), session.closed())
+            .await
+            .unwrap(),
+        Error::Protocol(_)
+    ));
+}
+
+#[tokio::test]
+async fn duplicate_reply_is_a_protocol_error() {
+    let transport = std::sync::Arc::new(common::MockTransport::new());
+    let (session, _) = Session::initiate(transport.clone(), SessionConfig::default())
+        .await
+        .unwrap();
+    let outgoing = session.start_request(vec![]).await.unwrap();
+    transport.inject(ezenki_rpc::Frame::Reply(ezenki_rpc::ReplyFrame {
+        request_id: outgoing.id(),
+        error: false,
+        payload: vec![],
+    }));
+    outgoing.reply().await.unwrap();
+    transport.inject(ezenki_rpc::Frame::Reply(ezenki_rpc::ReplyFrame {
+        request_id: outgoing.id(),
+        error: false,
+        payload: vec![],
+    }));
+    assert!(matches!(
+        timeout(Duration::from_secs(1), session.closed())
             .await
             .unwrap(),
         Error::Protocol(_)

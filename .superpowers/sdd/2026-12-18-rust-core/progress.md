@@ -31,29 +31,29 @@ initiation failures, blocked I/O, shutdown, and source-preserving terminal
 errors. Private unit tests cover allocator exhaustion/wrap and session cancel
 ID wrap.
 
+Completion audit compared the runtime logic with the protocol overview, TCP
+ordering rules, and Go test names. It found and fixed two directional ID
+history mistakes: unrelated same-number IDs no longer erase cancellation
+history across peer namespaces, and notifications now clear the correct
+incoming/outgoing history at the reuse boundary. The audit also found that an
+incoming Request Cancel allowance could incorrectly discard a Reply for an
+opposite-direction Request with the same number; Reply admission now uses only
+the opposite-direction Cancel allowance. Notifications overlapping active
+incoming IDs are rejected, notification stream receive returns a local
+`InvalidOperation`, request-handle generations stop at exhaustion instead of
+wrapping, and the first terminal cause remains stable. Regression coverage was
+added for each case.
+
 ## Verification
 
 Compiler: `rustc 1.100.1`, `cargo 1.100.1`.
 
-Final acceptance passed:
+The final no-default-feature suite passed after the audit fixes: 5 unit tests,
+69 integration tests, and 1 rustdoc test. Focused runs for cancellation,
+requests, streams, session cancellation, lifecycle and liveness also passed.
+The all-feature run, lint/docs/example, and extracted-package verification are
+being repeated against the final audited commit before completion.
 
-- `cargo fmt -- --check`
-- `cargo test --no-default-features` and `cargo test --all-features`: each
-  passed 3 unit tests, 49 integration tests, and 1 rustdoc test.
-- `cargo clippy --all-targets --all-features -- -D warnings`
-- `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features`
-- `cargo run --example mock_peer` (printed `world`)
-- `git diff --check`
-- `cargo package --list` and `cargo package --allow-dirty`: Cargo built the
-  extracted package successfully. `--allow-dirty` was needed solely because
-  the pre-existing `codex-exec.sh` change is outside the crate. Cargo emitted
-  only the expected missing-license metadata warning; no license was invented.
-
-Clippy initially found `async_yields_async` in the ping reservation race test;
-the test was corrected, then the final full suite and lint run passed. Package
-contents include the library, mock example, README, manifest/lockfile and
-integration tests; there are no transport bindings.
-
-Implementation commit: `da6fbc8` (`feat(rust): implement transport-neutral
-RPC session core`). Earlier package setup commit: `85a3921` (`feat(rust): add
-RPC frame and transport types`). Planning commits: `b6ddcaa` and `de230b3`.
+Earlier implementation commits: `da6fbc8` and its package setup parent
+`85a3921`; final audited commit ID and acceptance output are recorded after
+verification. Planning commits: `b6ddcaa` and `de230b3`.

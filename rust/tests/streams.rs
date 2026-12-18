@@ -68,6 +68,91 @@ async fn invalid_stream_sequence_is_a_protocol_error() {
 }
 
 #[tokio::test]
+async fn duplicate_start_post_end_and_unknown_stream_are_protocol_errors() {
+    let scenarios = [
+        vec![Frame::Stream(StreamFrame {
+            request_id: 9,
+            stream_id: 1,
+            start: true,
+            end: true,
+            payload: vec![],
+        })],
+        vec![
+            Frame::Request(ezenki_rpc::RequestFrame {
+                request_id: 9,
+                no_reply_or_streams: true,
+                payload: vec![],
+            }),
+            Frame::Stream(StreamFrame {
+                request_id: 9,
+                stream_id: 1,
+                start: true,
+                end: true,
+                payload: vec![],
+            }),
+        ],
+        vec![
+            Frame::Request(ezenki_rpc::RequestFrame {
+                request_id: 9,
+                no_reply_or_streams: false,
+                payload: vec![],
+            }),
+            Frame::Stream(StreamFrame {
+                request_id: 9,
+                stream_id: 1,
+                start: true,
+                end: false,
+                payload: vec![],
+            }),
+            Frame::Stream(StreamFrame {
+                request_id: 9,
+                stream_id: 1,
+                start: true,
+                end: false,
+                payload: vec![],
+            }),
+        ],
+        vec![
+            Frame::Request(ezenki_rpc::RequestFrame {
+                request_id: 9,
+                no_reply_or_streams: false,
+                payload: vec![],
+            }),
+            Frame::Stream(StreamFrame {
+                request_id: 9,
+                stream_id: 1,
+                start: true,
+                end: true,
+                payload: vec![],
+            }),
+            Frame::Stream(StreamFrame {
+                request_id: 9,
+                stream_id: 1,
+                start: false,
+                end: false,
+                payload: vec![],
+            }),
+        ],
+    ];
+    for scenario in scenarios {
+        let transport = std::sync::Arc::new(common::MockTransport::new());
+        let (session, mut _incoming) =
+            Session::initiate(transport.clone(), SessionConfig::default())
+                .await
+                .unwrap();
+        for frame in scenario {
+            transport.inject(frame);
+        }
+        assert!(matches!(
+            timeout(Duration::from_secs(1), session.closed())
+                .await
+                .unwrap(),
+            Error::Protocol(_)
+        ));
+    }
+}
+
+#[tokio::test]
 async fn dropped_stream_wait_keeps_the_next_chunk() {
     let (ta, tb) = common::PairTransport::pair();
     let (a, _) = Session::initiate(ta, SessionConfig::default())
@@ -148,6 +233,76 @@ async fn local_stream_misuse_is_rejected_without_ending_request() {
     request.reply(vec![]).await.unwrap();
     outgoing.reply().await.unwrap();
     a.abort();
+}
+
+#[tokio::test]
+async fn incoming_reply_waits_for_open_stream_to_terminate() {
+    let transport = std::sync::Arc::new(common::MockTransport::new());
+    let (session, mut incoming) = Session::initiate(transport.clone(), SessionConfig::default())
+        .await
+        .unwrap();
+    transport.inject(Frame::Request(ezenki_rpc::RequestFrame {
+        request_id: 15,
+        no_reply_or_streams: false,
+        payload: vec![],
+    }));
+    transport.inject(Frame::Stream(StreamFrame {
+        request_id: 15,
+        stream_id: 2,
+        start: true,
+        end: false,
+        payload: vec![1],
+    }));
+    let mut request = incoming.recv().await.unwrap();
+    request.recv_stream().await.unwrap();
+    assert!(matches!(
+        request.reply(vec![]).await,
+        Err(Error::InvalidOperation(_))
+    ));
+    transport.inject(Frame::Stream(StreamFrame {
+        request_id: 15,
+        stream_id: 2,
+        start: false,
+        end: true,
+        payload: vec![2],
+    }));
+    request.recv_stream().await.unwrap();
+    request.reply(vec![]).await.unwrap();
+    session.abort();
+}
+
+#[tokio::test]
+async fn unread_streams_do_not_block_remote_close() {
+    let transport = std::sync::Arc::new(common::MockTransport::new());
+    let (session, _incoming) = Session::initiate(transport.clone(), SessionConfig::default())
+        .await
+        .unwrap();
+    transport.inject(Frame::Request(ezenki_rpc::RequestFrame {
+        request_id: 16,
+        no_reply_or_streams: false,
+        payload: vec![],
+    }));
+    for stream_id in 0..128 {
+        transport.inject(Frame::Stream(StreamFrame {
+            request_id: 16,
+            stream_id,
+            start: true,
+            end: true,
+            payload: vec![stream_id as u8],
+        }));
+    }
+    let close = ezenki_rpc::CloseFrame {
+        code: 0,
+        error: false,
+        payload: vec![],
+    };
+    transport.inject(Frame::Close(close.clone()));
+    assert!(matches!(
+        timeout(Duration::from_secs(1), session.closed())
+            .await
+            .unwrap(),
+        Error::Closed { frame: Some(frame), .. } if frame == close
+    ));
 }
 
 #[tokio::test]

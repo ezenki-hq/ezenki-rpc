@@ -19,6 +19,7 @@ pub struct MockTransport {
     receive_failure: Mutex<Option<std::io::ErrorKind>>,
     close_failure: Mutex<Option<std::io::ErrorKind>>,
     close_count: std::sync::atomic::AtomicUsize,
+    initiate_count: std::sync::atomic::AtomicUsize,
     send_blocked: std::sync::atomic::AtomicBool,
     send_started: Notify,
     send_release: Notify,
@@ -38,6 +39,7 @@ impl MockTransport {
             receive_failure: Mutex::new(None),
             close_failure: Mutex::new(None),
             close_count: 0.into(),
+            initiate_count: 0.into(),
             send_blocked: false.into(),
             send_started: Notify::new(),
             send_release: Notify::new(),
@@ -78,6 +80,10 @@ impl MockTransport {
     pub fn close_count(&self) -> usize {
         self.close_count.load(std::sync::atomic::Ordering::SeqCst)
     }
+    pub fn initiate_count(&self) -> usize {
+        self.initiate_count
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
     pub fn block_sends(&self) {
         self.send_blocked
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -94,6 +100,8 @@ impl MockTransport {
 impl Transport for MockTransport {
     fn initiate(&self) -> TransportFuture<'_, ()> {
         Box::pin(async {
+            self.initiate_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.init_started.notify_one();
             loop {
                 let released = self.init_release.notified();
