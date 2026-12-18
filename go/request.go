@@ -16,12 +16,13 @@ func (e *ApplicationError) Error() string { return "ezenki application error" }
 
 // OutgoingRequest tracks one Request independently of any one waiter.
 type OutgoingRequest struct {
-	session *Session
-	id      uint16
-	payload []byte
-	done    chan struct{}
-	reply   *Reply
-	err     error
+	session     *Session
+	id          uint16
+	payload     []byte
+	done        chan struct{}
+	reply       *Reply
+	err         error
+	sendStreams map[uint16]streamState
 }
 
 func (r *OutgoingRequest) ID() uint16      { return r.id }
@@ -60,15 +61,17 @@ func (r *OutgoingRequest) WaitReply(ctx context.Context) ([]byte, error) {
 
 // IncomingRequest is a Request delivered to the configured handler.
 type IncomingRequest struct {
-	session *Session
-	id      uint16
-	payload []byte
-	noReply bool
-	ctx     context.Context
-	cancel  context.CancelFunc
-	done    chan struct{}
-	err     error
-	streams chan Stream
+	session     *Session
+	id          uint16
+	payload     []byte
+	noReply     bool
+	ctx         context.Context
+	cancel      context.CancelFunc
+	done        chan struct{}
+	err         error
+	streams     chan Stream
+	sendStreams map[uint16]streamState
+	recvStreams map[uint16]streamState
 }
 
 func (r *IncomingRequest) ID() uint16               { return r.id }
@@ -107,6 +110,11 @@ func (r *IncomingRequest) reply(ctx context.Context, isErr bool, payload []byte)
 	}
 	if s.incoming[r.id] != r {
 		return fmt.Errorf("%w: Request is no longer active", ErrAPI)
+	}
+	for _, state := range r.recvStreams {
+		if state != streamEnded {
+			return fmt.Errorf("%w: associated Stream is active", ErrAPI)
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -185,7 +193,7 @@ func (s *Session) receiveRequest(f *Request) {
 		return
 	}
 	rctx, cancel := context.WithCancel(s.ctx)
-	r := &IncomingRequest{session: s, id: f.RequestID, payload: append([]byte(nil), f.Payload...), noReply: f.NoReplyOrStreams, ctx: rctx, cancel: cancel, done: make(chan struct{}), streams: make(chan Stream, 64)}
+	r := &IncomingRequest{session: s, id: f.RequestID, payload: append([]byte(nil), f.Payload...), noReply: f.NoReplyOrStreams, ctx: rctx, cancel: cancel, done: make(chan struct{}), streams: make(chan Stream, 64), recvStreams: make(map[uint16]streamState)}
 	if !f.NoReplyOrStreams {
 		s.incoming[f.RequestID] = r
 	}

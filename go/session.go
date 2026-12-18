@@ -137,6 +137,8 @@ func (s *Session) reader() {
 			s.receiveRequest(f)
 		case *Reply:
 			s.receiveReply(f)
+		case *Stream:
+			s.receiveStream(f)
 		default:
 			s.terminate(&ProtocolError{Reason: fmt.Sprintf("unexpected %T before request support", frame)})
 			return
