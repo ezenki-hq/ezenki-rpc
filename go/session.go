@@ -1,0 +1,261 @@
+package ezenki
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+)
+
+// SessionConfig controls protocol behavior independently of transport setup.
+type SessionConfig struct {
+	CancelRetryInterval time.Duration
+}
+type outbound struct {
+	frame Frame
+	after func()
+}
+
+// Session owns protocol state and serializes outbound logical frames.
+type Session struct {
+	transport                    Transport
+	config                       SessionConfig
+	mu                           sync.Mutex
+	started, closing, terminated bool
+	err                          error
+	ctx                          context.Context
+	cancel                       context.CancelFunc
+	done                         chan struct{}
+	out                          chan outbound
+	closeOnce                    sync.Once
+	closeDone                    chan struct{}
+	closeErr                     error
+}
+
+// NewSession constructs a session around an application supplied transport.
+func NewSession(transport Transport, config SessionConfig) (*Session, error) {
+	if transport == nil {
+		return nil, fmt.Errorf("%w: nil transport", ErrAPI)
+	}
+	if config.CancelRetryInterval == 0 {
+		config.CancelRetryInterval = time.Second
+	}
+	if config.CancelRetryInterval < 0 {
+		return nil, fmt.Errorf("%w: negative cancellation interval", ErrAPI)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Session{transport: transport, config: config, ctx: ctx, cancel: cancel, done: make(chan struct{}), out: make(chan outbound, 128), closeDone: make(chan struct{})}, nil
+}
+
+// Initiate prepares the transport and starts its reader and writer. Its
+// context applies only to initiation.
+func (s *Session) Initiate(ctx context.Context) error {
+	s.mu.Lock()
+	if s.started || s.terminated {
+		s.mu.Unlock()
+		return fmt.Errorf("%w: session already initiated or terminated", ErrAPI)
+	}
+	s.started = true
+	s.mu.Unlock()
+	if err := s.transport.Initiate(ctx); err != nil {
+		e := &TransportError{Operation: "initiate", Cause: err}
+		s.terminate(e)
+		return e
+	}
+	s.mu.Lock()
+	dead := s.terminated
+	s.mu.Unlock()
+	if dead {
+		return s.Err()
+	}
+	go s.writer()
+	go s.reader()
+	return nil
+}
+func (s *Session) writer() {
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case item := <-s.out:
+			if item.frame == nil {
+				continue
+			}
+			if err := s.transport.Send(s.ctx, item.frame); err != nil {
+				s.mu.Lock()
+				closed := s.terminated
+				s.mu.Unlock()
+				if !closed {
+					s.terminate(&TransportError{Operation: "send", Cause: err})
+				}
+				return
+			}
+			if item.after != nil {
+				item.after()
+			}
+			if closeFrame, ok := item.frame.(*Close); ok {
+				s.finishClose(nil)
+				s.terminate(&SessionClosedError{Close: cloneClose(closeFrame)})
+				return
+			}
+		}
+	}
+}
+func (s *Session) reader() {
+	for {
+		frame, err := s.transport.Receive(s.ctx)
+		if err != nil {
+			s.mu.Lock()
+			closed := s.terminated
+			s.mu.Unlock()
+			if !closed {
+				s.terminate(&TransportError{Operation: "receive", Cause: err})
+			}
+			return
+		}
+		if err := validateFrame(frame); err != nil {
+			s.terminate(err)
+			return
+		}
+		switch f := frame.(type) {
+		case *Close:
+			s.terminate(&SessionClosedError{Close: cloneClose(f)})
+			return
+		case *Ping:
+			s.mu.Lock()
+			if !s.terminated && !s.closing {
+				s.out <- outbound{frame: &Pong{HasID: f.HasID, ID: f.ID}}
+			}
+			s.mu.Unlock()
+		default:
+			s.terminate(&ProtocolError{Reason: fmt.Sprintf("unexpected %T before request support", frame)})
+			return
+		}
+	}
+}
+func validateFrame(f Frame) error {
+	if f == nil {
+		return &ProtocolError{Reason: "nil frame"}
+	}
+	switch v := f.(type) {
+	case *Request:
+		if v == nil {
+			return &ProtocolError{Reason: "nil Request"}
+		}
+	case *Reply:
+		if v == nil {
+			return &ProtocolError{Reason: "nil Reply"}
+		}
+	case *Stream:
+		if v == nil {
+			return &ProtocolError{Reason: "nil Stream"}
+		}
+	case *Cancel:
+		if v == nil || !validTarget(v.Target) {
+			return &ProtocolError{Reason: "invalid Cancel target"}
+		}
+	case *CancelAcknowledged:
+		if v == nil || !validTarget(v.Target) {
+			return &ProtocolError{Reason: "invalid Cancel Acknowledged target"}
+		}
+	case *Close:
+		if v == nil {
+			return &ProtocolError{Reason: "nil Close"}
+		}
+	case *Ping:
+		if v == nil {
+			return &ProtocolError{Reason: "nil Ping"}
+		}
+	case *Pong:
+		if v == nil {
+			return &ProtocolError{Reason: "nil Pong"}
+		}
+	default:
+		return &ProtocolError{Reason: fmt.Sprintf("unknown frame type %T", f)}
+	}
+	return nil
+}
+func validTarget(t CancelTarget) bool {
+	switch v := t.(type) {
+	case *RequestTarget:
+		return v != nil
+	case *StreamTarget:
+		return v != nil
+	case *SessionTarget:
+		return v != nil
+	default:
+		return false
+	}
+}
+func cloneClose(c *Close) *Close {
+	if c == nil {
+		return nil
+	}
+	r := *c
+	r.Payload = append([]byte(nil), c.Payload...)
+	return &r
+}
+
+// Close sends the terminal Close frame, then closes the transport. If its
+// context expires while Send is blocked, the transport is aborted.
+func (s *Session) Close(ctx context.Context, frame Close) error {
+	s.mu.Lock()
+	if s.terminated {
+		err := s.err
+		s.mu.Unlock()
+		return err
+	}
+	if !s.started {
+		s.mu.Unlock()
+		return fmt.Errorf("%w: session is not initiated", ErrAPI)
+	}
+	if s.closing {
+		s.mu.Unlock()
+		return fmt.Errorf("%w: Close already in progress", ErrAPI)
+	}
+	s.closing = true
+	s.failOperationsLocked(&SessionClosedError{Close: cloneClose(&frame)})
+	s.out <- outbound{frame: cloneClose(&frame)}
+	s.mu.Unlock()
+	select {
+	case <-ctx.Done():
+		s.terminate(ctx.Err())
+		return ctx.Err()
+	case <-s.closeDone:
+		return s.closeErr
+	}
+}
+func (s *Session) finishClose(err error) {
+	s.closeOnce.Do(func() { s.closeErr = err; close(s.closeDone) })
+}
+func (s *Session) terminate(cause error) {
+	s.mu.Lock()
+	if s.terminated {
+		s.mu.Unlock()
+		return
+	}
+	s.terminated = true
+	if cause == nil {
+		cause = ErrSessionTerminated
+	}
+	if !errors.Is(cause, ErrSessionTerminated) {
+		if _, ok := cause.(*ProtocolError); !ok {
+			cause = &SessionClosedError{Cause: cause}
+		}
+	}
+	s.err = cause
+	s.failOperationsLocked(cause)
+	close(s.done)
+	s.cancel()
+	s.mu.Unlock()
+	_ = s.transport.Close()
+	s.finishClose(cause)
+}
+func (s *Session) failOperationsLocked(error) {}
+
+// Done closes when the session becomes terminal.
+func (s *Session) Done() <-chan struct{} { return s.done }
+
+// Err returns the terminal session cause, or nil while active.
+func (s *Session) Err() error { s.mu.Lock(); defer s.mu.Unlock(); return s.err }
