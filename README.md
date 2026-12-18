@@ -10,9 +10,10 @@ implementer's control.
 
 ## Status
 
-The transport-neutral Go core is implemented in the `go/` module. The first
-transport binding targets TCP and Unix-domain `SOCK_STREAM` sockets and is
-planned for a later phase. Rust, WASM, and other integrations are also planned.
+The transport-neutral Go core is implemented in the `go/` module. A standalone
+transport-neutral Tokio Rust core is implemented in `rust/`. TCP and Unix-domain
+`SOCK_STREAM` bindings are planned separately; neither core includes a wire
+binding yet.
 
 ## Documentation
 
@@ -22,6 +23,8 @@ planned for a later phase. Rust, WASM, and other integrations are also planned.
   layouts, flags, examples, and conformance guidance.
 - [Go core](go/) — transport-neutral session, request, stream, and cancellation
   APIs.
+- [Rust core](rust/) — standalone Tokio library using an application-supplied
+  `Transport` implementation.
 
 ## Design priorities
 
