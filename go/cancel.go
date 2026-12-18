@@ -12,8 +12,9 @@ type cancelKey struct {
 	request, stream, session uint16
 }
 type pendingCancel struct {
-	target     CancelTarget
-	generation uint64
+	target      CancelTarget
+	generation  uint64
+	retryQueued bool
 }
 
 func requestCancelKey(id uint16) cancelKey     { return cancelKey{kind: 1, request: id} }
@@ -57,20 +58,37 @@ func (r *IncomingRequest) CancelStream(ctx context.Context, id uint16) error {
 func (r *IncomingRequest) cancelTarget(ctx context.Context, target CancelTarget) error {
 	s := r.session
 	s.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		s.mu.Unlock()
+		return err
+	}
 	if s.terminated {
 		s.mu.Unlock()
 		return s.err
 	}
-	if r.noReply || s.incoming[r.id] != r {
+	if r.noReply {
 		s.mu.Unlock()
 		return fmt.Errorf("%w: cancellation target is not active", ErrAPI)
 	}
 	key, _ := keyForTarget(target)
+	if key.kind == 1 && r.cancelIssued {
+		s.mu.Unlock()
+		return nil
+	}
+	if key.kind == 2 && r.cancelledStreams[key.stream] {
+		s.mu.Unlock()
+		return nil
+	}
+	if s.incoming[r.id] != r {
+		s.mu.Unlock()
+		return fmt.Errorf("%w: cancellation target is not active", ErrAPI)
+	}
 	if existing := s.pendingCancels[key]; existing != nil {
 		s.mu.Unlock()
 		return nil
 	}
 	if key.kind == 2 {
+		s.awaitingStreamCancelAck[key] = true
 		state, ok := r.recvStreams[key.stream]
 		if !ok {
 			s.mu.Unlock()
@@ -79,14 +97,25 @@ func (r *IncomingRequest) cancelTarget(ctx context.Context, target CancelTarget)
 		if state == streamEnded { /* a crossed end remains cancellable */
 		}
 		r.recvStreams[key.stream] = streamCancelled
+		r.cancelledStreams[key.stream] = true
+		kept := r.streamQueue[:0]
+		for _, chunk := range r.streamQueue {
+			if chunk.StreamID != key.stream {
+				kept = append(kept, chunk)
+			}
+		}
+		r.streamQueue = kept
 	} else {
+		r.cancelIssued = true
+		s.awaitingRequestCancelAck[r.id] = true
+		s.retiredIncoming[r.id] = true
 		delete(s.incoming, r.id)
 		s.cancelledIncoming[r.id] = true
 		r.finish(ErrCancelled)
 	}
 	pc := &pendingCancel{target: target, generation: uint64(time.Now().UnixNano())}
 	s.pendingCancels[key] = pc
-	s.out <- outbound{frame: &Cancel{Target: target}}
+	s.enqueueLocked(outbound{frame: &Cancel{Target: target}})
 	s.mu.Unlock()
 	go s.retryCancel(key, pc)
 	select {
@@ -109,7 +138,10 @@ func (s *Session) retryCancel(key cancelKey, pc *pendingCancel) {
 				s.mu.Unlock()
 				return
 			}
-			s.out <- outbound{frame: &Cancel{Target: pc.target}}
+			if !pc.retryQueued {
+				pc.retryQueued = true
+				s.enqueueLocked(outbound{frame: &Cancel{Target: pc.target}, retryKey: key, retry: pc})
+			}
 			s.mu.Unlock()
 		}
 	}
@@ -127,7 +159,7 @@ func (s *Session) receiveCancel(frame *Cancel) {
 			expected = s.lastRemoteSessionCancel + 1
 		}
 		if s.haveRemoteSessionCancel && sessionTarget.CancelID == s.lastRemoteSessionCancel {
-			s.out <- outbound{frame: &CancelAcknowledged{Target: frame.Target}}
+			s.enqueueLocked(outbound{frame: &CancelAcknowledged{Target: frame.Target}})
 			s.mu.Unlock()
 			return
 		}
@@ -138,7 +170,16 @@ func (s *Session) receiveCancel(frame *Cancel) {
 		}
 		s.haveRemoteSessionCancel = true
 		s.lastRemoteSessionCancel = sessionTarget.CancelID
+		// The newly received session command supersedes operation-frame
+		// discard allowances, while scoped cancellation acknowledgments remain due.
+		clear(s.awaitingRequestCancelAck)
+		clear(s.awaitingStreamCancelAck)
 		for id, r := range s.outgoing {
+			copyStreams := make(map[uint16]streamState, len(r.sendStreams))
+			for streamID, state := range r.sendStreams {
+				copyStreams[streamID] = state
+			}
+			s.cancelledOutgoingStreams[id] = copyStreams
 			delete(s.outgoing, id)
 			s.retired[id] = true
 			r.finish(nil, ErrCancelled)
@@ -146,14 +187,15 @@ func (s *Session) receiveCancel(frame *Cancel) {
 		for id, r := range s.incoming {
 			delete(s.incoming, id)
 			s.cancelledIncoming[id] = true
+			s.retiredIncoming[id] = true
 			r.finish(ErrCancelled)
 		}
-		s.out <- outbound{frame: &CancelAcknowledged{Target: frame.Target}}
+		s.enqueueLocked(outbound{frame: &CancelAcknowledged{Target: frame.Target}})
 		s.mu.Unlock()
 		return
 	}
 	if s.remoteCancels[key] {
-		s.out <- outbound{frame: &CancelAcknowledged{Target: frame.Target}}
+		s.enqueueLocked(outbound{frame: &CancelAcknowledged{Target: frame.Target}})
 		s.mu.Unlock()
 		return
 	}
@@ -161,16 +203,35 @@ func (s *Session) receiveCancel(frame *Cancel) {
 	case *RequestTarget:
 		r := s.outgoing[target.RequestID]
 		if r == nil {
+			if s.retired[target.RequestID] {
+				s.remoteCancels[key] = true
+				s.enqueueLocked(outbound{frame: &CancelAcknowledged{Target: frame.Target}})
+				s.mu.Unlock()
+				return
+			}
 			s.mu.Unlock()
 			s.terminate(&ProtocolError{Reason: "Cancel for unknown Request"})
 			return
 		}
+		copyStreams := make(map[uint16]streamState, len(r.sendStreams))
+		for streamID, state := range r.sendStreams {
+			copyStreams[streamID] = state
+		}
+		s.cancelledOutgoingStreams[target.RequestID] = copyStreams
 		delete(s.outgoing, target.RequestID)
 		s.retired[target.RequestID] = true
 		r.finish(nil, ErrCancelled)
 	case *StreamTarget:
 		r := s.outgoing[target.RequestID]
 		if r == nil {
+			if streams, exists := s.cancelledOutgoingStreams[target.RequestID]; exists {
+				if _, known := streams[target.StreamID]; known {
+					s.remoteCancels[key] = true
+					s.enqueueLocked(outbound{frame: &CancelAcknowledged{Target: frame.Target}})
+					s.mu.Unlock()
+					return
+				}
+			}
 			s.mu.Unlock()
 			s.terminate(&ProtocolError{Reason: "Cancel for unknown Request"})
 			return
@@ -189,7 +250,7 @@ func (s *Session) receiveCancel(frame *Cancel) {
 		}
 	}
 	s.remoteCancels[key] = true
-	s.out <- outbound{frame: &CancelAcknowledged{Target: frame.Target}}
+	s.enqueueLocked(outbound{frame: &CancelAcknowledged{Target: frame.Target}})
 	s.mu.Unlock()
 }
 func (s *Session) receiveCancelAck(frame *CancelAcknowledged) {
@@ -205,7 +266,7 @@ func (s *Session) receiveCancelAck(frame *CancelAcknowledged) {
 	}
 	pc := s.pendingCancels[key]
 	if pc == nil {
-		if s.remoteCancels[key] {
+		if s.completedCancels[key] {
 			s.mu.Unlock()
 			return
 		}
@@ -219,8 +280,19 @@ func (s *Session) receiveCancelAck(frame *CancelAcknowledged) {
 		return
 	}
 	delete(s.pendingCancels, key)
+	s.completedCancels[key] = true
+	if key.kind == 1 {
+		delete(s.awaitingRequestCancelAck, key.request)
+	}
+	if key.kind == 2 {
+		delete(s.awaitingStreamCancelAck, key)
+	}
 	if sessionTarget, isSession := frame.Target.(*SessionTarget); isSession {
 		s.localSessionCancel = nil
+		// A session acknowledgment closes every in-flight data boundary, even
+		// when narrower cancellation commands still await their own acknowledgments.
+		clear(s.awaitingRequestCancelAck)
+		clear(s.awaitingStreamCancelAck)
 		s.lastLocalSessionID = sessionTarget.CancelID
 		s.haveLocalSessionID = true
 		if s.localSessionDone != nil {
@@ -234,10 +306,17 @@ func (s *Session) receiveCancelAck(frame *CancelAcknowledged) {
 // Cancel synchronizes a session-wide cancellation. Timing out the wait does not
 // undo the committed barrier or its retransmission.
 func (s *Session) Cancel(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	if s.terminated {
 		s.mu.Unlock()
 		return s.Err()
+	}
+	if !s.started || s.closing {
+		s.mu.Unlock()
+		return fmt.Errorf("%w: session is not accepting cancellation", ErrAPI)
 	}
 	if s.localSessionCancel == nil {
 		id := s.nextSessionCancelID
@@ -249,6 +328,11 @@ func (s *Session) Cancel(ctx context.Context) error {
 		s.pendingCancels[key] = pc
 		s.localSessionDone = make(chan struct{})
 		for rid, r := range s.outgoing {
+			copyStreams := make(map[uint16]streamState, len(r.sendStreams))
+			for streamID, state := range r.sendStreams {
+				copyStreams[streamID] = state
+			}
+			s.cancelledOutgoingStreams[rid] = copyStreams
 			delete(s.outgoing, rid)
 			s.retired[rid] = true
 			r.finish(nil, ErrCancelled)
@@ -256,9 +340,10 @@ func (s *Session) Cancel(ctx context.Context) error {
 		for rid, r := range s.incoming {
 			delete(s.incoming, rid)
 			s.cancelledIncoming[rid] = true
+			s.retiredIncoming[rid] = true
 			r.finish(ErrCancelled)
 		}
-		s.out <- outbound{frame: &Cancel{Target: target}}
+		s.enqueueLocked(outbound{frame: &Cancel{Target: target}})
 		go s.retryCancel(key, pc)
 	}
 	done := s.localSessionDone

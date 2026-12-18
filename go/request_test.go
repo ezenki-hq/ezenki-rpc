@@ -45,16 +45,18 @@ func TestHandlerMakesNestedCall(t *testing.T) {
 		}
 		_ = r.Reply(context.Background(), v)
 	}}, SessionConfig{HandleRequest: func(r *IncomingRequest) { _ = r.Reply(context.Background(), r.Payload()) }})
-	_ = b
-	v, e := a.Call(context.Background(), []byte("outer"))
-	if e != nil || string(v) != "outer" {
+	v, e := b.Call(context.Background(), []byte("outer"))
+	if e != nil || string(v) != "inner" {
 		t.Fatalf("%q %v", v, e)
 	}
 	_ = err
 }
 func TestRequestIDReuseAndWaitTimeout(t *testing.T) {
-	a, _ := sessions(t, SessionConfig{}, SessionConfig{HandleRequest: func(r *IncomingRequest) { _ = r.Reply(context.Background(), []byte("ok")) }})
+	at, _ := memoryPair()
+	a, _ := NewSession(at, SessionConfig{})
+	_ = a.Initiate(context.Background())
 	r, _ := a.StartRequest(context.Background(), nil)
+	_ = <-at.out
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if _, e := r.WaitReply(ctx); !errors.Is(e, context.Canceled) {
@@ -66,6 +68,7 @@ func TestRequestIDReuseAndWaitTimeout(t *testing.T) {
 	if !active {
 		t.Fatal("wait timeout released active ID")
 	}
+	at.inject(&Reply{RequestID: r.ID(), Payload: []byte("ok")})
 	if _, e := r.WaitReply(context.Background()); e != nil {
 		t.Fatal(e)
 	}
@@ -73,9 +76,11 @@ func TestRequestIDReuseAndWaitTimeout(t *testing.T) {
 	a.nextID = r.ID()
 	a.mu.Unlock()
 	n, _ := a.StartRequest(context.Background(), nil)
+	_ = <-at.out
 	if n.ID() != r.ID() {
 		t.Fatalf("id not reused: %d != %d", n.ID(), r.ID())
 	}
+	at.inject(&Reply{RequestID: n.ID(), Payload: []byte("ok")})
 	if _, e := n.WaitReply(context.Background()); e != nil {
 		t.Fatal(e)
 	}
@@ -104,6 +109,9 @@ func TestFireAndForget(t *testing.T) {
 	if err := first.Reply(context.Background(), nil); !errors.Is(err, ErrAPI) {
 		t.Fatalf("reply error %v", err)
 	}
+	if _, err := first.ReceiveStream(context.Background()); !errors.Is(err, ErrAPI) {
+		t.Fatalf("ReceiveStream error %v", err)
+	}
 	close(release)
 	_ = b
 }
@@ -127,5 +135,17 @@ func TestRequestViolations(t *testing.T) {
 	var p *ProtocolError
 	if !errors.As(a.Err(), &p) {
 		t.Fatalf("error %v", a.Err())
+	}
+}
+
+func TestRequestIDExhaustion(t *testing.T) {
+	a, _ := sessions(t, SessionConfig{}, SessionConfig{})
+	a.mu.Lock()
+	for i := 0; i < 1<<16; i++ {
+		a.outgoing[uint16(i)] = &OutgoingRequest{id: uint16(i), done: make(chan struct{})}
+	}
+	a.mu.Unlock()
+	if _, err := a.StartRequest(context.Background(), nil); !errors.Is(err, ErrRequestIDsExhausted) {
+		t.Fatalf("allocation error %v", err)
 	}
 }

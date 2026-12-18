@@ -45,33 +45,70 @@ func (r *OutgoingRequest) SendStream(ctx context.Context, id uint16, start, end 
 	} else {
 		r.sendStreams[id] = streamOpen
 	}
-	s.out <- outbound{frame: &Stream{RequestID: r.id, StreamID: id, Start: start, End: end, Payload: append([]byte(nil), payload...)}}
+	s.enqueueLocked(outbound{frame: &Stream{RequestID: r.id, StreamID: id, Start: start, End: end, Payload: append([]byte(nil), payload...)}})
 	return nil
 }
 
 // ReceiveStream receives the next incremental chunk associated with this Request.
 func (r *IncomingRequest) ReceiveStream(ctx context.Context) (Stream, error) {
-	select {
-	case chunk := <-r.streams:
-		return cloneStream(chunk), nil
-	case <-ctx.Done():
-		return Stream{}, ctx.Err()
-	case <-r.done:
-		if r.err != nil {
-			return Stream{}, r.err
+	if r.noReply {
+		return Stream{}, fmt.Errorf("%w: fire-and-forget Request has no Streams", ErrAPI)
+	}
+	for {
+		r.session.mu.Lock()
+		select {
+		case <-r.done:
+			err := r.err
+			r.session.mu.Unlock()
+			if err != nil {
+				return Stream{}, err
+			}
+			return Stream{}, ErrSessionTerminated
+		default:
 		}
-		return Stream{}, ErrSessionTerminated
+		if len(r.streamQueue) > 0 {
+			chunk := r.streamQueue[0]
+			r.streamQueue[0] = Stream{}
+			r.streamQueue = r.streamQueue[1:]
+			if len(r.streamQueue) > 0 {
+				select {
+				case r.streamWake <- struct{}{}:
+				default:
+				}
+			}
+			r.session.mu.Unlock()
+			return cloneStream(chunk), nil
+		}
+		r.session.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return Stream{}, ctx.Err()
+		case <-r.done:
+			r.session.mu.Lock()
+			err := r.err
+			r.session.mu.Unlock()
+			if err != nil {
+				return Stream{}, err
+			}
+			return Stream{}, ErrSessionTerminated
+		case <-r.streamWake:
+		}
 	}
 }
 func cloneStream(s Stream) Stream { s.Payload = append([]byte(nil), s.Payload...); return s }
 
 func (s *Session) receiveStream(f *Stream) {
 	s.mu.Lock()
-	if s.retired[f.RequestID] {
+	if s.localSessionCancel != nil {
 		s.mu.Unlock()
 		return
 	}
 	if s.cancelledIncoming[f.RequestID] {
+		if !s.awaitingRequestCancelAck[f.RequestID] {
+			s.mu.Unlock()
+			s.terminate(&ProtocolError{Reason: "Stream after Request cancellation acknowledgment"})
+			return
+		}
 		s.mu.Unlock()
 		return
 	}
@@ -87,6 +124,10 @@ func (s *Session) receiveStream(f *Stream) {
 		s.terminate(&ProtocolError{Reason: "first Stream chunk lacks start"})
 		return
 	}
+	if exists && state == streamCancelled && s.awaitingStreamCancelAck[streamCancelKey(f.RequestID, f.StreamID)] {
+		s.mu.Unlock()
+		return
+	}
 	if exists && (state != streamOpen || f.Start) {
 		s.mu.Unlock()
 		s.terminate(&ProtocolError{Reason: "duplicate or post-terminal Stream chunk"})
@@ -97,12 +138,10 @@ func (s *Session) receiveStream(f *Stream) {
 	} else {
 		r.recvStreams[f.StreamID] = streamOpen
 	}
-	chunk := cloneStream(*f)
+	r.streamQueue = append(r.streamQueue, cloneStream(*f))
 	select {
-	case r.streams <- chunk:
-		s.mu.Unlock()
+	case r.streamWake <- struct{}{}:
 	default:
-		s.mu.Unlock()
-		s.terminate(&ProtocolError{Reason: "incoming Stream queue capacity exceeded"})
 	}
+	s.mu.Unlock()
 }

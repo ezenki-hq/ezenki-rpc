@@ -14,8 +14,10 @@ type SessionConfig struct {
 	HandleRequest       func(*IncomingRequest)
 }
 type outbound struct {
-	frame Frame
-	after func()
+	frame    Frame
+	after    func()
+	retryKey cancelKey
+	retry    *pendingCancel
 }
 
 // Session owns protocol state and serializes outbound logical frames.
@@ -28,7 +30,8 @@ type Session struct {
 	ctx                          context.Context
 	cancel                       context.CancelFunc
 	done                         chan struct{}
-	out                          chan outbound
+	outWake                      chan struct{}
+	outQueue                     []outbound
 	closeOnce                    sync.Once
 	closeDone                    chan struct{}
 	closeErr                     error
@@ -36,9 +39,14 @@ type Session struct {
 	outgoing                     map[uint16]*OutgoingRequest
 	incoming                     map[uint16]*IncomingRequest
 	retired                      map[uint16]bool
+	retiredIncoming              map[uint16]bool
 	pendingCancels               map[cancelKey]*pendingCancel
 	remoteCancels                map[cancelKey]bool
 	cancelledIncoming            map[uint16]bool
+	cancelledOutgoingStreams     map[uint16]map[uint16]streamState
+	awaitingRequestCancelAck     map[uint16]bool
+	awaitingStreamCancelAck      map[cancelKey]bool
+	completedCancels             map[cancelKey]bool
 	nextSessionCancelID          uint16
 	lastRemoteSessionCancel      uint16
 	haveRemoteSessionCancel      bool
@@ -61,7 +69,7 @@ func NewSession(transport Transport, config SessionConfig) (*Session, error) {
 		return nil, fmt.Errorf("%w: negative cancellation interval", ErrAPI)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Session{transport: transport, config: config, ctx: ctx, cancel: cancel, done: make(chan struct{}), out: make(chan outbound, 128), closeDone: make(chan struct{}), outgoing: make(map[uint16]*OutgoingRequest), incoming: make(map[uint16]*IncomingRequest), retired: make(map[uint16]bool), pendingCancels: make(map[cancelKey]*pendingCancel), remoteCancels: make(map[cancelKey]bool), cancelledIncoming: make(map[uint16]bool), pings: make(map[pingKey]chan struct{})}, nil
+	return &Session{transport: transport, config: config, ctx: ctx, cancel: cancel, done: make(chan struct{}), outWake: make(chan struct{}, 1), closeDone: make(chan struct{}), outgoing: make(map[uint16]*OutgoingRequest), incoming: make(map[uint16]*IncomingRequest), retired: make(map[uint16]bool), retiredIncoming: make(map[uint16]bool), pendingCancels: make(map[cancelKey]*pendingCancel), remoteCancels: make(map[cancelKey]bool), cancelledIncoming: make(map[uint16]bool), cancelledOutgoingStreams: make(map[uint16]map[uint16]streamState), pings: make(map[pingKey]chan struct{}), awaitingRequestCancelAck: make(map[uint16]bool), awaitingStreamCancelAck: make(map[cancelKey]bool), completedCancels: make(map[cancelKey]bool)}, nil
 }
 
 // Initiate prepares the transport and starts its reader and writer. Its
@@ -94,7 +102,31 @@ func (s *Session) writer() {
 		select {
 		case <-s.ctx.Done():
 			return
-		case item := <-s.out:
+		case <-s.outWake:
+			s.mu.Lock()
+			if len(s.outQueue) == 0 {
+				s.mu.Unlock()
+				continue
+			}
+			item := s.outQueue[0]
+			s.outQueue[0] = outbound{}
+			s.outQueue = s.outQueue[1:]
+			if len(s.outQueue) > 0 {
+				select {
+				case s.outWake <- struct{}{}:
+				default:
+				}
+			}
+			s.mu.Unlock()
+			if item.retry != nil {
+				s.mu.Lock()
+				valid := s.pendingCancels[item.retryKey] == item.retry
+				item.retry.retryQueued = false
+				s.mu.Unlock()
+				if !valid {
+					continue
+				}
+			}
 			if item.frame == nil {
 				continue
 			}
@@ -111,11 +143,18 @@ func (s *Session) writer() {
 				item.after()
 			}
 			if closeFrame, ok := item.frame.(*Close); ok {
-				s.finishClose(nil)
 				s.terminate(&SessionClosedError{Close: cloneClose(closeFrame)})
+				s.finishClose(nil)
 				return
 			}
 		}
+	}
+}
+func (s *Session) enqueueLocked(item outbound) {
+	s.outQueue = append(s.outQueue, item)
+	select {
+	case s.outWake <- struct{}{}:
+	default:
 	}
 }
 func (s *Session) reader() {
@@ -134,6 +173,16 @@ func (s *Session) reader() {
 			s.terminate(err)
 			return
 		}
+		s.mu.Lock()
+		closing := s.closing
+		s.mu.Unlock()
+		if closing {
+			if _, remoteClose := frame.(*Close); remoteClose {
+				s.terminate(&SessionClosedError{Close: cloneClose(frame.(*Close))})
+				return
+			}
+			continue
+		}
 		switch f := frame.(type) {
 		case *Close:
 			s.terminate(&SessionClosedError{Close: cloneClose(f)})
@@ -141,7 +190,7 @@ func (s *Session) reader() {
 		case *Ping:
 			s.mu.Lock()
 			if !s.terminated && !s.closing {
-				s.out <- outbound{frame: &Pong{HasID: f.HasID, ID: f.ID}}
+				s.enqueueLocked(outbound{frame: &Pong{HasID: f.HasID, ID: f.ID}})
 			}
 			s.mu.Unlock()
 		case *Request:
@@ -228,6 +277,9 @@ func cloneClose(c *Close) *Close {
 // Close sends the terminal Close frame, then closes the transport. If its
 // context expires while Send is blocked, the transport is aborted.
 func (s *Session) Close(ctx context.Context, frame Close) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	if s.terminated {
 		err := s.err
@@ -244,13 +296,17 @@ func (s *Session) Close(ctx context.Context, frame Close) error {
 	}
 	s.closing = true
 	s.failOperationsLocked(&SessionClosedError{Close: cloneClose(&frame)})
-	s.out <- outbound{frame: cloneClose(&frame)}
+	s.outQueue = nil
+	s.enqueueLocked(outbound{frame: cloneClose(&frame)})
 	s.mu.Unlock()
 	select {
 	case <-ctx.Done():
 		s.terminate(ctx.Err())
 		return ctx.Err()
 	case <-s.closeDone:
+		if closed, ok := s.closeErr.(*SessionClosedError); ok && closed.Close != nil && closed.Cause == nil {
+			return nil
+		}
 		return s.closeErr
 	}
 }
@@ -274,6 +330,19 @@ func (s *Session) terminate(cause error) {
 	}
 	s.err = cause
 	s.failOperationsLocked(cause)
+	s.outQueue = nil
+	clear(s.pendingCancels)
+	clear(s.remoteCancels)
+	clear(s.completedCancels)
+	clear(s.pings)
+	clear(s.awaitingRequestCancelAck)
+	clear(s.awaitingStreamCancelAck)
+	clear(s.cancelledIncoming)
+	clear(s.cancelledOutgoingStreams)
+	clear(s.retired)
+	clear(s.retiredIncoming)
+	s.localSessionCancel = nil
+	s.localSessionDone = nil
 	close(s.done)
 	s.cancel()
 	s.mu.Unlock()

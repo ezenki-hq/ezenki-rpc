@@ -21,9 +21,13 @@ func (s *Session) Ping(ctx context.Context, id *uint16) error {
 		frame.ID = *id
 	}
 	s.mu.Lock()
-	if s.terminated {
+	if !s.started || s.terminated || s.closing {
 		s.mu.Unlock()
-		return s.Err()
+		return fmt.Errorf("%w: session is not accepting Ping", ErrAPI)
+	}
+	if err := ctx.Err(); err != nil {
+		s.mu.Unlock()
+		return err
 	}
 	if _, exists := s.pings[key]; exists {
 		s.mu.Unlock()
@@ -31,7 +35,7 @@ func (s *Session) Ping(ctx context.Context, id *uint16) error {
 	}
 	waiter := make(chan struct{})
 	s.pings[key] = waiter
-	s.out <- outbound{frame: frame}
+	s.enqueueLocked(outbound{frame: frame})
 	s.mu.Unlock()
 	select {
 	case <-ctx.Done():

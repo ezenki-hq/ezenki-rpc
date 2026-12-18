@@ -61,17 +61,20 @@ func (r *OutgoingRequest) WaitReply(ctx context.Context) ([]byte, error) {
 
 // IncomingRequest is a Request delivered to the configured handler.
 type IncomingRequest struct {
-	session     *Session
-	id          uint16
-	payload     []byte
-	noReply     bool
-	ctx         context.Context
-	cancel      context.CancelFunc
-	done        chan struct{}
-	err         error
-	streams     chan Stream
-	sendStreams map[uint16]streamState
-	recvStreams map[uint16]streamState
+	session          *Session
+	id               uint16
+	payload          []byte
+	noReply          bool
+	ctx              context.Context
+	cancel           context.CancelFunc
+	done             chan struct{}
+	err              error
+	streamQueue      []Stream
+	streamWake       chan struct{}
+	cancelIssued     bool
+	cancelledStreams map[uint16]bool
+	sendStreams      map[uint16]streamState
+	recvStreams      map[uint16]streamState
 }
 
 func (r *IncomingRequest) ID() uint16               { return r.id }
@@ -84,6 +87,7 @@ func (r *IncomingRequest) finish(err error) {
 		return
 	default:
 		r.err = err
+		r.streamQueue = nil
 		close(r.done)
 		r.cancel()
 	}
@@ -122,7 +126,7 @@ func (r *IncomingRequest) reply(ctx context.Context, isErr bool, payload []byte)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	s.out <- outbound{frame: &Reply{RequestID: r.id, Error: isErr, Payload: append([]byte(nil), payload...)}}
+	s.enqueueLocked(outbound{frame: &Reply{RequestID: r.id, Error: isErr, Payload: append([]byte(nil), payload...)}})
 	delete(s.incoming, r.id)
 	r.finish(nil)
 	return nil
@@ -145,9 +149,14 @@ func (s *Session) StartRequest(ctx context.Context, payload []byte) (*OutgoingRe
 	if err != nil {
 		return nil, err
 	}
+	for key := range s.remoteCancels {
+		if key.request == id {
+			delete(s.remoteCancels, key)
+		}
+	}
 	r := &OutgoingRequest{session: s, id: id, payload: append([]byte(nil), payload...), done: make(chan struct{})}
 	s.outgoing[id] = r
-	s.out <- outbound{frame: &Request{RequestID: id, Payload: append([]byte(nil), payload...)}}
+	s.enqueueLocked(outbound{frame: &Request{RequestID: id, Payload: append([]byte(nil), payload...)}})
 	return r, nil
 }
 func (s *Session) allocateIDLocked() (uint16, error) {
@@ -187,7 +196,17 @@ func (s *Session) Notify(ctx context.Context, payload []byte) error {
 	if err != nil {
 		return err
 	}
-	s.out <- outbound{frame: &Request{RequestID: id, NoReplyOrStreams: true, Payload: append([]byte(nil), payload...)}}
+	for key := range s.remoteCancels {
+		if key.request == id {
+			delete(s.remoteCancels, key)
+		}
+	}
+	for key := range s.remoteCancels {
+		if key.request == id {
+			delete(s.remoteCancels, key)
+		}
+	}
+	s.enqueueLocked(outbound{frame: &Request{RequestID: id, NoReplyOrStreams: true, Payload: append([]byte(nil), payload...)}})
 	return nil
 }
 func (s *Session) receiveRequest(f *Request) {
@@ -198,18 +217,26 @@ func (s *Session) receiveRequest(f *Request) {
 	}
 	if s.localSessionCancel != nil {
 		if !f.NoReplyOrStreams {
-			s.retired[f.RequestID] = true
+			s.retiredIncoming[f.RequestID] = true
 		}
 		s.mu.Unlock()
 		return
 	}
-	if !f.NoReplyOrStreams && s.incoming[f.RequestID] != nil {
+	if s.retiredIncoming[f.RequestID] || s.incoming[f.RequestID] != nil {
 		s.mu.Unlock()
 		s.terminate(&ProtocolError{Reason: "Request ID already active"})
 		return
 	}
-	rctx, cancel := context.WithCancel(s.ctx)
-	r := &IncomingRequest{session: s, id: f.RequestID, payload: append([]byte(nil), f.Payload...), noReply: f.NoReplyOrStreams, ctx: rctx, cancel: cancel, done: make(chan struct{}), streams: make(chan Stream, 64), recvStreams: make(map[uint16]streamState)}
+	rctx, cancel := s.ctx, func() {}
+	if !f.NoReplyOrStreams {
+		rctx, cancel = context.WithCancel(s.ctx)
+	}
+	for key := range s.completedCancels {
+		if key.kind == 2 && key.request == f.RequestID {
+			delete(s.completedCancels, key)
+		}
+	}
+	r := &IncomingRequest{session: s, id: f.RequestID, payload: append([]byte(nil), f.Payload...), noReply: f.NoReplyOrStreams, ctx: rctx, cancel: cancel, done: make(chan struct{}), streamWake: make(chan struct{}, 1), recvStreams: make(map[uint16]streamState), cancelledStreams: make(map[uint16]bool)}
 	if !f.NoReplyOrStreams {
 		s.incoming[f.RequestID] = r
 	}
@@ -225,11 +252,22 @@ func (s *Session) receiveRequest(f *Request) {
 }
 func (s *Session) receiveReply(f *Reply) {
 	s.mu.Lock()
+	if s.localSessionCancel != nil {
+		s.mu.Unlock()
+		return
+	}
 	r := s.outgoing[f.RequestID]
 	if r == nil {
 		s.mu.Unlock()
 		s.terminate(&ProtocolError{Reason: "Reply for unknown Request"})
 		return
+	}
+	for _, state := range r.sendStreams {
+		if state == streamOpen {
+			s.mu.Unlock()
+			s.terminate(&ProtocolError{Reason: "Reply received while an outgoing Stream is active"})
+			return
+		}
 	}
 	delete(s.outgoing, f.RequestID)
 	r.finish(f, nil)

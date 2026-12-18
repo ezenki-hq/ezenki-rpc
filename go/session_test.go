@@ -61,6 +61,41 @@ func TestCloseInterruptsBlockedSend(t *testing.T) {
 	}
 }
 
+func TestRemoteCloseInterruptsBlockedSend(t *testing.T) {
+	left, right := memoryPair()
+	left.sendGate = make(chan struct{})
+	a, _ := NewSession(left, SessionConfig{})
+	b, _ := NewSession(right, SessionConfig{})
+	_ = a.Initiate(context.Background())
+	_ = b.Initiate(context.Background())
+	result := make(chan error, 1)
+	go func() { result <- a.Close(context.Background(), Close{}) }()
+	time.Sleep(10 * time.Millisecond)
+	left.inject(&Close{Code: 0})
+	select {
+	case <-a.Done():
+	case <-time.After(time.Second):
+		t.Fatal("remote Close did not terminate blocked Send")
+	}
+	select {
+	case <-result:
+	case <-time.After(time.Second):
+		t.Fatal("Close caller remained blocked")
+	}
+}
+
+func TestCloseSendFailureIsReturned(t *testing.T) {
+	left, right := memoryPair()
+	left.sendErr = io.ErrClosedPipe
+	a, _ := NewSession(left, SessionConfig{})
+	_ = a.Initiate(context.Background())
+	err := a.Close(context.Background(), Close{})
+	if !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("Close error %v", err)
+	}
+	_ = right
+}
+
 func TestTransportTermination(t *testing.T) {
 	left, _ := memoryPair()
 	s, _ := NewSession(left, SessionConfig{})
@@ -98,6 +133,7 @@ type memoryTransport struct {
 	closed   chan struct{}
 	once     sync.Once
 	sendGate <-chan struct{}
+	sendErr  error
 }
 
 func memoryPair() (*memoryTransport, *memoryTransport) {
@@ -106,6 +142,9 @@ func memoryPair() (*memoryTransport, *memoryTransport) {
 }
 func (m *memoryTransport) Initiate(context.Context) error { return nil }
 func (m *memoryTransport) Send(ctx context.Context, f Frame) error {
+	if m.sendErr != nil {
+		return m.sendErr
+	}
 	if m.sendGate != nil {
 		select {
 		case <-m.sendGate:

@@ -22,7 +22,10 @@ func TestPingTimeoutKeepsCorrelation(t *testing.T) {
 	id := uint16(7)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*10)
 	defer cancel()
-	if err := a.Ping(ctx, &id); !errors.Is(err, context.DeadlineExceeded) {
+	first := make(chan error, 1)
+	go func() { first <- a.Ping(ctx, &id) }()
+	_ = <-at.out
+	if err := <-first; !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Ping error %v", err)
 	}
 	a.mu.Lock()
@@ -30,6 +33,21 @@ func TestPingTimeoutKeepsCorrelation(t *testing.T) {
 		t.Fatal("timed-out Ping lost correlation")
 	}
 	a.mu.Unlock()
+	if err := a.Ping(context.Background(), &id); !errors.Is(err, ErrAPI) {
+		t.Fatalf("duplicate Ping error %v", err)
+	}
+	at.inject(&Pong{HasID: true, ID: id})
+	time.Sleep(5 * time.Millisecond)
+	done := make(chan error, 1)
+	go func() { done <- a.Ping(context.Background(), &id) }()
+	ping := <-at.out
+	if frame, ok := ping.(*Ping); !ok || frame.ID != id {
+		t.Fatalf("Ping frame %#v", ping)
+	}
+	at.inject(&Pong{HasID: true, ID: id})
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
 }
 func TestPongViolationAndPingDisconnect(t *testing.T) {
 	a, _ := sessions(t, SessionConfig{}, SessionConfig{})
