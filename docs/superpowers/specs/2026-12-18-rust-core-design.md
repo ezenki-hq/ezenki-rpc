@@ -13,9 +13,9 @@ the session cancellation ID sequence used by the existing implementation.
 The Go library is a reference for behavior and test cases, not API shape.
 No wire handshake is defined by the core protocol.
 
-The user approved the session-task approach and the proposed public API shape
-in the conversation. This document spells out implementation decisions for
-review before implementation planning.
+The user approved the session-task approach and this written design in the
+conversation, including supplying a transport through `Arc<dyn Transport>`.
+This document is the approved contract for implementation planning.
 
 ## Approaches
 
