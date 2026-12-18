@@ -61,4 +61,22 @@ func TestPongViolationAndPingDisconnect(t *testing.T) {
 		t.Fatalf("error %T", a.Err())
 	}
 }
+
+func TestPingWaitTerminatesOnDisconnect(t *testing.T) {
+	at, _ := memoryPair()
+	a, _ := NewSession(at, SessionConfig{})
+	_ = a.Initiate(context.Background())
+	result := make(chan error, 1)
+	go func() { result <- a.Ping(context.Background(), nil) }()
+	_ = <-at.out
+	at.Close()
+	select {
+	case err := <-result:
+		if err == nil {
+			t.Fatal("Ping succeeded after disconnect")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Ping waiter survived disconnect")
+	}
+}
 func ptr16(v uint16) *uint16 { return &v }

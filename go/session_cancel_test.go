@@ -2,28 +2,99 @@ package ezenki
 
 import (
 	"context"
+	"errors"
+	"sync"
 	"testing"
 	"time"
 )
 
 func TestConcurrentSessionCancels(t *testing.T) {
-	a, b := sessions(t, SessionConfig{CancelRetryInterval: time.Millisecond * 10}, SessionConfig{CancelRetryInterval: time.Millisecond * 10})
+	at, bt := memoryPair()
+	barrier := &cancelReceiveBarrier{ready: make(chan struct{})}
+	gatedA := &ackReceiveGate{Transport: at, gate: make(chan struct{}), ackSeen: make(chan struct{}, 1), barrier: barrier}
+	gatedB := &ackReceiveGate{Transport: bt, gate: make(chan struct{}), ackSeen: make(chan struct{}, 1), barrier: barrier}
+	a, _ := NewSession(gatedA, SessionConfig{})
+	b, _ := NewSession(gatedB, SessionConfig{})
+	_ = a.Initiate(context.Background())
+	_ = b.Initiate(context.Background())
 	errs := make(chan error, 2)
 	go func() { errs <- a.Cancel(context.Background()) }()
 	go func() { errs <- b.Cancel(context.Background()) }()
-	for i := 0; i < 2; i++ {
-		select {
-		case err := <-errs:
-			if err != nil {
-				t.Fatal(err)
-			}
-		case <-time.After(time.Second):
-			t.Fatal("session cancellation did not synchronize")
+	<-gatedA.ackSeen
+	<-gatedB.ackSeen
+	close(gatedA.gate)
+	select {
+	case err := <-errs:
+		if err != nil {
+			t.Fatal(err)
 		}
+	case <-time.After(time.Second):
+		t.Fatal("B did not finish after its acknowledgment")
+	}
+	select {
+	case err := <-errs:
+		t.Fatalf("A finished without its acknowledgment: %v", err)
+	case <-time.After(10 * time.Millisecond):
 	}
 	if _, err := a.StartRequest(context.Background(), nil); err != nil {
-		t.Fatal(err)
+		t.Fatalf("A did not leave its acknowledged barrier: %v", err)
 	}
+	if _, err := b.StartRequest(context.Background(), nil); !errors.Is(err, ErrSessionCancelling) {
+		t.Fatalf("B crossed its unacknowledged barrier: %v", err)
+	}
+	close(gatedB.gate)
+	select {
+	case err := <-errs:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("A did not finish after its acknowledgment")
+	}
+}
+
+type cancelReceiveBarrier struct {
+	mu    sync.Mutex
+	count int
+	ready chan struct{}
+}
+type ackReceiveGate struct {
+	Transport
+	gate    chan struct{}
+	ackSeen chan struct{}
+	barrier *cancelReceiveBarrier
+}
+
+func (g *ackReceiveGate) Receive(ctx context.Context) (Frame, error) {
+	frame, err := g.Transport.Receive(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if cancel, ok := frame.(*Cancel); ok {
+		if _, session := cancel.Target.(*SessionTarget); session {
+			g.barrier.mu.Lock()
+			g.barrier.count++
+			if g.barrier.count == 2 {
+				close(g.barrier.ready)
+			}
+			ready := g.barrier.ready
+			g.barrier.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-ready:
+			}
+		}
+	}
+	if _, ok := frame.(*CancelAcknowledged); ok {
+		g.ackSeen <- struct{}{}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-g.gate:
+		}
+	}
+	return frame, nil
 }
 func TestSessionCancelIDValidationAndWrap(t *testing.T) {
 	a, _ := sessions(t, SessionConfig{}, SessionConfig{})
@@ -154,6 +225,17 @@ func TestSessionCancelPreservesScopedObligations(t *testing.T) {
 	if allowance {
 		t.Fatal("session acknowledgment left an in-flight data allowance")
 	}
+	select {
+	case retry := <-at.out:
+		frame, ok := retry.(*Cancel)
+		if !ok || frame.Target.(*RequestTarget).RequestID != 30 {
+			t.Fatalf("narrow retry %#v", retry)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("narrow cancellation did not retransmit")
+	}
+	at.inject(&CancelAcknowledged{Target: scoped.Target})
+	time.Sleep(10 * time.Millisecond)
 	at.inject(&Stream{RequestID: 30, StreamID: 1, Start: true})
 	select {
 	case <-a.Done():

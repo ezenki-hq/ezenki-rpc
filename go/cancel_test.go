@@ -127,6 +127,34 @@ func TestStreamCancelHistoryAfterReply(t *testing.T) {
 	}
 }
 
+func TestOldCancelAckAfterRequestIDReuseIsViolation(t *testing.T) {
+	at, _ := memoryPair()
+	delivered := make(chan *IncomingRequest, 2)
+	a, _ := NewSession(at, SessionConfig{HandleRequest: func(r *IncomingRequest) { delivered <- r }})
+	_ = a.Initiate(context.Background())
+	at.inject(&Request{RequestID: 52})
+	r := <-delivered
+	at.inject(&Stream{RequestID: 52, StreamID: 4, Start: true, End: true})
+	_, _ = r.ReceiveStream(context.Background())
+	_ = r.CancelStream(context.Background(), 4)
+	cancelFrame := (<-at.out).(*Cancel)
+	at.inject(&CancelAcknowledged{Target: cancelFrame.Target})
+	time.Sleep(time.Millisecond)
+	_ = r.Reply(context.Background(), nil)
+	_ = <-at.out
+	at.inject(&Request{RequestID: 52})
+	_ = <-delivered
+	at.inject(&CancelAcknowledged{Target: cancelFrame.Target})
+	select {
+	case <-a.Done():
+	case <-time.After(time.Second):
+		t.Fatal("old acknowledgment accepted after ID reuse")
+	}
+	if _, ok := a.Err().(*ProtocolError); !ok {
+		t.Fatalf("error %T", a.Err())
+	}
+}
+
 func TestUnhandledRequest(t *testing.T) {
 	at, bt := memoryPair()
 	a, _ := NewSession(at, SessionConfig{})
@@ -139,5 +167,41 @@ func TestUnhandledRequest(t *testing.T) {
 	}
 	if _, err = request.WaitReply(context.Background()); err != ErrCancelled {
 		t.Fatalf("unhandled Request result %v", err)
+	}
+}
+
+func TestRequestCancelPreservesPendingStreamCancel(t *testing.T) {
+	at, _ := memoryPair()
+	delivered := make(chan *IncomingRequest, 1)
+	a, _ := NewSession(at, SessionConfig{CancelRetryInterval: 5 * time.Millisecond, HandleRequest: func(r *IncomingRequest) { delivered <- r }})
+	_ = a.Initiate(context.Background())
+	at.inject(&Request{RequestID: 46})
+	r := <-delivered
+	at.inject(&Stream{RequestID: 46, StreamID: 8, Start: true})
+	if _, err := r.ReceiveStream(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	_ = r.CancelStream(context.Background(), 8)
+	streamCancel := (<-at.out).(*Cancel)
+	_ = r.Cancel(context.Background())
+	requestCancel := (<-at.out).(*Cancel)
+	if _, ok := requestCancel.Target.(*RequestTarget); !ok {
+		t.Fatalf("request command %#v", requestCancel)
+	}
+	at.inject(&CancelAcknowledged{Target: requestCancel.Target})
+	var retry *Cancel
+	select {
+	case frame := <-at.out:
+		retry, _ = frame.(*Cancel)
+	case <-time.After(time.Second):
+		t.Fatal("Stream cancellation obligation stopped")
+	}
+	if retry == nil || retry.Target.(*StreamTarget).StreamID != 8 {
+		t.Fatalf("retry %#v", retry)
+	}
+	at.inject(&CancelAcknowledged{Target: streamCancel.Target})
+	time.Sleep(10 * time.Millisecond)
+	if err := a.Err(); err != nil {
+		t.Fatalf("session terminated: %v", err)
 	}
 }

@@ -50,6 +50,15 @@ func TestStreamViolations(t *testing.T) {
 			at, _ := memoryPair()
 			a, _ := NewSession(at, SessionConfig{HandleRequest: func(*IncomingRequest) {}})
 			_ = a.Initiate(context.Background())
+			if tc.name != "fire and forget" {
+				at.inject(&Request{RequestID: 4})
+				time.Sleep(time.Millisecond)
+			}
+			if tc.name == "request direction" {
+				out, _ := a.StartRequest(context.Background(), nil)
+				_ = <-at.out
+				tc.frames[1] = &Stream{RequestID: out.ID(), StreamID: 1, Start: true}
+			}
 			for _, frame := range tc.frames {
 				at.inject(frame)
 				time.Sleep(time.Millisecond)
@@ -67,12 +76,20 @@ func TestStreamViolations(t *testing.T) {
 }
 
 func TestRejectedLocalStreamKeepsSessionUsable(t *testing.T) {
-	a, b := sessions(t, SessionConfig{}, SessionConfig{HandleRequest: func(r *IncomingRequest) { _ = r.Reply(context.Background(), nil) }})
+	incoming := make(chan *IncomingRequest, 1)
+	a, _ := sessions(t, SessionConfig{}, SessionConfig{HandleRequest: func(r *IncomingRequest) { incoming <- r }})
 	r, _ := a.StartRequest(context.Background(), nil)
+	in := <-incoming
 	if err := r.SendStream(context.Background(), 3, false, false, nil); !errors.Is(err, ErrAPI) {
 		t.Fatalf("invalid first chunk: %v", err)
 	}
 	if err := r.SendStream(context.Background(), 3, true, true, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := in.ReceiveStream(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := in.Reply(context.Background(), nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := r.WaitReply(context.Background()); err != nil {
@@ -81,7 +98,6 @@ func TestRejectedLocalStreamKeepsSessionUsable(t *testing.T) {
 	if err := a.Err(); err != nil {
 		t.Fatal(err)
 	}
-	_ = b
 }
 
 func TestStreamWaitAndDispatch(t *testing.T) {
