@@ -67,6 +67,14 @@ func cloneStream(s Stream) Stream { s.Payload = append([]byte(nil), s.Payload...
 
 func (s *Session) receiveStream(f *Stream) {
 	s.mu.Lock()
+	if s.retired[f.RequestID] {
+		s.mu.Unlock()
+		return
+	}
+	if s.cancelledIncoming[f.RequestID] {
+		s.mu.Unlock()
+		return
+	}
 	r := s.incoming[f.RequestID]
 	if r == nil || r.noReply {
 		s.mu.Unlock()

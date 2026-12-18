@@ -36,6 +36,9 @@ type Session struct {
 	outgoing                     map[uint16]*OutgoingRequest
 	incoming                     map[uint16]*IncomingRequest
 	retired                      map[uint16]bool
+	pendingCancels               map[cancelKey]*pendingCancel
+	remoteCancels                map[cancelKey]bool
+	cancelledIncoming            map[uint16]bool
 }
 
 // NewSession constructs a session around an application supplied transport.
@@ -50,7 +53,7 @@ func NewSession(transport Transport, config SessionConfig) (*Session, error) {
 		return nil, fmt.Errorf("%w: negative cancellation interval", ErrAPI)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Session{transport: transport, config: config, ctx: ctx, cancel: cancel, done: make(chan struct{}), out: make(chan outbound, 128), closeDone: make(chan struct{}), outgoing: make(map[uint16]*OutgoingRequest), incoming: make(map[uint16]*IncomingRequest), retired: make(map[uint16]bool)}, nil
+	return &Session{transport: transport, config: config, ctx: ctx, cancel: cancel, done: make(chan struct{}), out: make(chan outbound, 128), closeDone: make(chan struct{}), outgoing: make(map[uint16]*OutgoingRequest), incoming: make(map[uint16]*IncomingRequest), retired: make(map[uint16]bool), pendingCancels: make(map[cancelKey]*pendingCancel), remoteCancels: make(map[cancelKey]bool), cancelledIncoming: make(map[uint16]bool)}, nil
 }
 
 // Initiate prepares the transport and starts its reader and writer. Its
@@ -139,6 +142,10 @@ func (s *Session) reader() {
 			s.receiveReply(f)
 		case *Stream:
 			s.receiveStream(f)
+		case *Cancel:
+			s.receiveCancel(f)
+		case *CancelAcknowledged:
+			s.receiveCancelAck(f)
 		default:
 			s.terminate(&ProtocolError{Reason: fmt.Sprintf("unexpected %T before request support", frame)})
 			return

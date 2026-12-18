@@ -111,8 +111,11 @@ func (r *IncomingRequest) reply(ctx context.Context, isErr bool, payload []byte)
 	if s.incoming[r.id] != r {
 		return fmt.Errorf("%w: Request is no longer active", ErrAPI)
 	}
-	for _, state := range r.recvStreams {
-		if state != streamEnded {
+	if s.hasPendingStreamCancelLocked(r.id) {
+		return fmt.Errorf("%w: Stream cancellation is awaiting acknowledgment", ErrAPI)
+	}
+	for id, state := range r.recvStreams {
+		if state != streamEnded && !(state == streamCancelled && s.pendingCancels[streamCancelKey(r.id, id)] == nil) {
 			return fmt.Errorf("%w: associated Stream is active", ErrAPI)
 		}
 	}
@@ -200,6 +203,9 @@ func (s *Session) receiveRequest(f *Request) {
 	handler := s.config.HandleRequest
 	s.mu.Unlock()
 	if handler == nil {
+		if !f.NoReplyOrStreams {
+			go func() { _ = r.Cancel(context.Background()) }()
+		}
 		return
 	}
 	go handler(r)
