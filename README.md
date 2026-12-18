@@ -10,9 +10,9 @@ implementer's control.
 
 ## Status
 
-Ezenki RPC is currently a protocol specification. The first transport binding
-targets TCP and Unix-domain `SOCK_STREAM` sockets. Rust, Go, WASM, and other
-integrations are planned but are not implemented yet.
+The transport-neutral Go core is implemented in the `go/` module. The first
+transport binding targets TCP and Unix-domain `SOCK_STREAM` sockets and is
+planned for a later phase. Rust, WASM, and other integrations are also planned.
 
 ## Documentation
 
@@ -20,6 +20,8 @@ integrations are planned but are not implemented yet.
   lifecycle rules.
 - [TCP and Unix `SOCK_STREAM` transport](docs/transports/tcp.md) — binary frame
   layouts, flags, examples, and conformance guidance.
+- [Go core](go/) — transport-neutral session, request, stream, and cancellation
+  APIs.
 
 ## Design priorities
 

@@ -46,6 +46,7 @@ type Session struct {
 	localSessionDone             chan struct{}
 	lastLocalSessionID           uint16
 	haveLocalSessionID           bool
+	pings                        map[pingKey]chan struct{}
 }
 
 // NewSession constructs a session around an application supplied transport.
@@ -60,7 +61,7 @@ func NewSession(transport Transport, config SessionConfig) (*Session, error) {
 		return nil, fmt.Errorf("%w: negative cancellation interval", ErrAPI)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Session{transport: transport, config: config, ctx: ctx, cancel: cancel, done: make(chan struct{}), out: make(chan outbound, 128), closeDone: make(chan struct{}), outgoing: make(map[uint16]*OutgoingRequest), incoming: make(map[uint16]*IncomingRequest), retired: make(map[uint16]bool), pendingCancels: make(map[cancelKey]*pendingCancel), remoteCancels: make(map[cancelKey]bool), cancelledIncoming: make(map[uint16]bool)}, nil
+	return &Session{transport: transport, config: config, ctx: ctx, cancel: cancel, done: make(chan struct{}), out: make(chan outbound, 128), closeDone: make(chan struct{}), outgoing: make(map[uint16]*OutgoingRequest), incoming: make(map[uint16]*IncomingRequest), retired: make(map[uint16]bool), pendingCancels: make(map[cancelKey]*pendingCancel), remoteCancels: make(map[cancelKey]bool), cancelledIncoming: make(map[uint16]bool), pings: make(map[pingKey]chan struct{})}, nil
 }
 
 // Initiate prepares the transport and starts its reader and writer. Its
@@ -147,6 +148,8 @@ func (s *Session) reader() {
 			s.receiveRequest(f)
 		case *Reply:
 			s.receiveReply(f)
+		case *Pong:
+			s.receivePong(f)
 		case *Stream:
 			s.receiveStream(f)
 		case *Cancel:

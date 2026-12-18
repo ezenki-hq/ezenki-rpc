@@ -60,7 +60,10 @@ func TestRequestIDReuseAndWaitTimeout(t *testing.T) {
 	if _, e := r.WaitReply(ctx); !errors.Is(e, context.Canceled) {
 		t.Fatalf("wait error %v", e)
 	}
-	if a.outgoing[r.ID()] != r {
+	a.mu.Lock()
+	active := a.outgoing[r.ID()] == r
+	a.mu.Unlock()
+	if !active {
 		t.Fatal("wait timeout released active ID")
 	}
 	if _, e := r.WaitReply(context.Background()); e != nil {
