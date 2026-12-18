@@ -48,12 +48,27 @@ added for each case.
 
 Compiler: `rustc 1.100.1`, `cargo 1.100.1`.
 
-The final no-default-feature suite passed after the audit fixes: 5 unit tests,
-69 integration tests, and 1 rustdoc test. Focused runs for cancellation,
-requests, streams, session cancellation, lifecycle and liveness also passed.
-The all-feature run, lint/docs/example, and extracted-package verification are
-being repeated against the final audited commit before completion.
+Final acceptance passed after the audit fixes:
 
-Earlier implementation commits: `da6fbc8` and its package setup parent
-`85a3921`; final audited commit ID and acceptance output are recorded after
-verification. Planning commits: `b6ddcaa` and `de230b3`.
+- `cargo fmt -- --check`
+- `cargo test --no-default-features` and `cargo test --all-features`: each
+  passed 5 unit tests, 69 integration tests, and 1 rustdoc test.
+- `cargo clippy --all-targets --all-features -- -D warnings`
+- `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features`
+- `cargo run --example mock_peer` (printed `world`)
+- `git diff --check`
+- `cargo package --list` and `cargo package --allow-dirty`: Cargo built the
+  extracted crate successfully. The package contains 21 files. `--allow-dirty`
+  was needed solely because the pre-existing `codex-exec.sh` change is outside
+  the crate. Cargo emitted only the expected missing-license metadata warning;
+  no license was invented.
+
+An earlier clippy run found `async_yields_async` in the ping reservation race
+test. The test was corrected before the final lint run. The complete suite,
+lint, docs, example, package file list, and extracted-crate verification all
+pass against the final audited source.
+
+Final audited implementation commit: `0e50583` (`fix(rust): preserve
+directional RPC lifecycle histories`). Its parent implementation commit is
+`ee19884` (`feat(rust): implement transport-neutral RPC session core`). Earlier
+package setup commit: `85a3921`. Planning commits: `b6ddcaa` and `de230b3`.
