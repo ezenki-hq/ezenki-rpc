@@ -2,6 +2,7 @@ package ezenki
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 )
@@ -34,16 +35,53 @@ func TestStreamsDeliverIncrementally(t *testing.T) {
 }
 
 func TestStreamViolations(t *testing.T) {
-	a, _ := sessions(t, SessionConfig{}, SessionConfig{})
-	a.transport.(*memoryTransport).inject(&Stream{RequestID: 4, StreamID: 1, Payload: []byte("x")})
-	select {
-	case <-a.Done():
-	case <-time.After(time.Second):
-		t.Fatal("invalid Stream did not terminate")
+	cases := []struct {
+		name   string
+		frames []Frame
+	}{
+		{"missing start", []Frame{&Stream{RequestID: 4, StreamID: 1}}},
+		{"duplicate start", []Frame{&Stream{RequestID: 4, StreamID: 1, Start: true}, &Stream{RequestID: 4, StreamID: 1, Start: true}}},
+		{"post end", []Frame{&Stream{RequestID: 4, StreamID: 1, Start: true, End: true}, &Stream{RequestID: 4, StreamID: 1}}},
+		{"request direction", []Frame{&Request{RequestID: 4}, &Stream{RequestID: 5, StreamID: 1, Start: true}}},
+		{"fire and forget", []Frame{&Request{RequestID: 4, NoReplyOrStreams: true}, &Stream{RequestID: 4, StreamID: 1, Start: true}}},
 	}
-	if _, ok := a.Err().(*ProtocolError); !ok {
-		t.Fatalf("error %T", a.Err())
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			at, _ := memoryPair()
+			a, _ := NewSession(at, SessionConfig{HandleRequest: func(*IncomingRequest) {}})
+			_ = a.Initiate(context.Background())
+			for _, frame := range tc.frames {
+				at.inject(frame)
+				time.Sleep(time.Millisecond)
+			}
+			select {
+			case <-a.Done():
+			case <-time.After(time.Second):
+				t.Fatal("invalid Stream did not terminate")
+			}
+			if _, ok := a.Err().(*ProtocolError); !ok {
+				t.Fatalf("error %T", a.Err())
+			}
+		})
 	}
+}
+
+func TestRejectedLocalStreamKeepsSessionUsable(t *testing.T) {
+	a, b := sessions(t, SessionConfig{}, SessionConfig{HandleRequest: func(r *IncomingRequest) { _ = r.Reply(context.Background(), nil) }})
+	r, _ := a.StartRequest(context.Background(), nil)
+	if err := r.SendStream(context.Background(), 3, false, false, nil); !errors.Is(err, ErrAPI) {
+		t.Fatalf("invalid first chunk: %v", err)
+	}
+	if err := r.SendStream(context.Background(), 3, true, true, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.WaitReply(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Err(); err != nil {
+		t.Fatal(err)
+	}
+	_ = b
 }
 
 func TestStreamWaitAndDispatch(t *testing.T) {

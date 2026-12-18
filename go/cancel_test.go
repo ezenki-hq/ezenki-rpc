@@ -2,6 +2,7 @@ package ezenki
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 )
@@ -36,18 +37,28 @@ func TestRequestCancelRetiresID(t *testing.T) {
 	}
 }
 func TestStreamCancelAndInFlightEnd(t *testing.T) {
+	at, _ := memoryPair()
 	delivered := make(chan *IncomingRequest, 1)
-	a, b := sessions(t, SessionConfig{}, SessionConfig{HandleRequest: func(r *IncomingRequest) { delivered <- r }})
-	out, _ := a.StartRequest(context.Background(), nil)
-	in := <-delivered
-	_ = out.SendStream(context.Background(), 1, true, true, nil)
-	if _, err := in.ReceiveStream(context.Background()); err != nil {
+	a, _ := NewSession(at, SessionConfig{HandleRequest: func(r *IncomingRequest) { delivered <- r }})
+	_ = a.Initiate(context.Background())
+	at.inject(&Request{RequestID: 9})
+	r := <-delivered
+	at.inject(&Stream{RequestID: 9, StreamID: 1, Start: true, End: true})
+	if _, err := r.ReceiveStream(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if err := in.CancelStream(context.Background(), 1); err != nil {
+	if err := r.CancelStream(context.Background(), 1); err != nil {
 		t.Fatal(err)
 	}
-	_ = b
+	command := (<-at.out).(*Cancel)
+	if err := r.Reply(context.Background(), nil); !errors.Is(err, ErrAPI) {
+		t.Fatalf("Reply before ack: %v", err)
+	}
+	at.inject(&CancelAcknowledged{Target: command.Target})
+	time.Sleep(time.Millisecond)
+	if err := r.Reply(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
 }
 func TestCancelRetransmitsAndDuplicates(t *testing.T) {
 	at, _ := memoryPair()

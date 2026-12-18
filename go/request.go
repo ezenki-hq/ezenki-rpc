@@ -201,11 +201,6 @@ func (s *Session) Notify(ctx context.Context, payload []byte) error {
 			delete(s.remoteCancels, key)
 		}
 	}
-	for key := range s.remoteCancels {
-		if key.request == id {
-			delete(s.remoteCancels, key)
-		}
-	}
 	s.enqueueLocked(outbound{frame: &Request{RequestID: id, NoReplyOrStreams: true, Payload: append([]byte(nil), payload...)}})
 	return nil
 }

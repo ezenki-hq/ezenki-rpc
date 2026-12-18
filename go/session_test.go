@@ -111,6 +111,35 @@ func TestTransportTermination(t *testing.T) {
 	}
 }
 
+func TestInitiateFailure(t *testing.T) {
+	left, _ := memoryPair()
+	left.initErr = io.ErrClosedPipe
+	a, _ := NewSession(left, SessionConfig{})
+	err := a.Initiate(context.Background())
+	if !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("init error %v", err)
+	}
+	select {
+	case <-a.Done():
+	default:
+		t.Fatal("failed initiation left active session")
+	}
+}
+
+func TestSendFailureTerminatesPendingRequest(t *testing.T) {
+	left, _ := memoryPair()
+	a, _ := NewSession(left, SessionConfig{})
+	_ = a.Initiate(context.Background())
+	left.sendErr = io.ErrClosedPipe
+	r, err := a.StartRequest(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.WaitReply(context.Background()); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("wait error %v", err)
+	}
+}
+
 func TestMalformedLogicalFrame(t *testing.T) {
 	left, _ := memoryPair()
 	s, _ := NewSession(left, SessionConfig{})
@@ -134,13 +163,14 @@ type memoryTransport struct {
 	once     sync.Once
 	sendGate <-chan struct{}
 	sendErr  error
+	initErr  error
 }
 
 func memoryPair() (*memoryTransport, *memoryTransport) {
 	aToB, bToA := make(chan Frame, 32), make(chan Frame, 32)
 	return &memoryTransport{in: bToA, out: aToB, closed: make(chan struct{})}, &memoryTransport{in: aToB, out: bToA, closed: make(chan struct{})}
 }
-func (m *memoryTransport) Initiate(context.Context) error { return nil }
+func (m *memoryTransport) Initiate(context.Context) error { return m.initErr }
 func (m *memoryTransport) Send(ctx context.Context, f Frame) error {
 	if m.sendErr != nil {
 		return m.sendErr

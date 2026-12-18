@@ -80,6 +80,10 @@ func TestRequestIDReuseAndWaitTimeout(t *testing.T) {
 	if n.ID() != r.ID() {
 		t.Fatalf("id not reused: %d != %d", n.ID(), r.ID())
 	}
+	oldPayload, oldErr := r.WaitReply(context.Background())
+	if oldErr != nil || string(oldPayload) != "ok" {
+		t.Fatalf("stale handle changed after reuse: %q %v", oldPayload, oldErr)
+	}
 	at.inject(&Reply{RequestID: n.ID(), Payload: []byte("ok")})
 	if _, e := n.WaitReply(context.Background()); e != nil {
 		t.Fatal(e)
@@ -147,5 +151,32 @@ func TestRequestIDExhaustion(t *testing.T) {
 	a.mu.Unlock()
 	if _, err := a.StartRequest(context.Background(), nil); !errors.Is(err, ErrRequestIDsExhausted) {
 		t.Fatalf("allocation error %v", err)
+	}
+}
+
+func TestDisconnectTerminatesPendingOperations(t *testing.T) {
+	at, _ := memoryPair()
+	a, _ := NewSession(at, SessionConfig{})
+	_ = a.Initiate(context.Background())
+	out, _ := a.StartRequest(context.Background(), nil)
+	_ = <-at.out
+	at.Close()
+	if _, err := out.WaitReply(context.Background()); err == nil {
+		t.Fatal("pending Reply survived disconnect")
+	}
+}
+
+func TestDisconnectCancelsIncomingHandler(t *testing.T) {
+	at, _ := memoryPair()
+	delivered := make(chan *IncomingRequest, 1)
+	a, _ := NewSession(at, SessionConfig{HandleRequest: func(r *IncomingRequest) { delivered <- r }})
+	_ = a.Initiate(context.Background())
+	at.inject(&Request{RequestID: 81})
+	r := <-delivered
+	at.Close()
+	select {
+	case <-r.Context().Done():
+	case <-time.After(time.Second):
+		t.Fatal("handler context survived disconnect")
 	}
 }

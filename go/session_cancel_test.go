@@ -164,3 +164,31 @@ func TestSessionCancelPreservesScopedObligations(t *testing.T) {
 		t.Fatal("scoped target changed")
 	}
 }
+
+func TestRemoteSessionCancelSupersedesDataAllowance(t *testing.T) {
+	at, _ := memoryPair()
+	delivered := make(chan *IncomingRequest, 1)
+	a, _ := NewSession(at, SessionConfig{HandleRequest: func(r *IncomingRequest) { delivered <- r }})
+	_ = a.Initiate(context.Background())
+	at.inject(&Request{RequestID: 34})
+	r := <-delivered
+	_ = r.Cancel(context.Background())
+	_ = <-at.out
+	at.inject(&Cancel{Target: &SessionTarget{CancelID: 0}})
+	if _, ok := (<-at.out).(*CancelAcknowledged); !ok {
+		t.Fatal("missing session acknowledgment")
+	}
+	a.mu.Lock()
+	_, pending := a.pendingCancels[requestCancelKey(34)]
+	allowance := a.awaitingRequestCancelAck[34]
+	a.mu.Unlock()
+	if !pending || allowance {
+		t.Fatalf("pending %v discard allowance %v", pending, allowance)
+	}
+	at.inject(&Stream{RequestID: 34, StreamID: 1, Start: true})
+	select {
+	case <-a.Done():
+	case <-time.After(time.Second):
+		t.Fatal("post remote session boundary frame discarded")
+	}
+}
