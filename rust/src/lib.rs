@@ -26,3 +26,5 @@ pub use frame::{
 pub use transport::{Transport, TransportError, TransportFuture};
 mod session;
 pub use session::{IncomingRequest, IncomingRequests, OutgoingRequest, Session, SessionConfig};
+#[cfg(feature = "tcp")]
+pub mod tcp;

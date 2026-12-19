@@ -163,8 +163,13 @@ func (s *Session) reader() {
 		if err != nil {
 			s.mu.Lock()
 			closed := s.terminated
+			closing := s.closing
 			s.mu.Unlock()
-			if !closed {
+			// Sending our own final Close also closes the transport. Its reader
+			// can therefore observe EOF before the writer publishes the Close
+			// result. The writer owns that terminal transition; only it can tell
+			// whether the final frame completed or failed.
+			if !closed && !closing {
 				s.terminate(&TransportError{Operation: "receive", Cause: err})
 			}
 			return

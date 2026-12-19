@@ -1,10 +1,14 @@
 # ezenki-rpc
 
-Transport-independent asynchronous core for Ezenki RPC. It provides logical
-protocol frames and a Tokio session over an application-supplied transport.
-No wire codec or transport binding is included.
+Asynchronous Ezenki RPC core with logical protocol frames and a Tokio session.
+The default feature set stays transport-independent. Enable the optional `tcp`
+feature to use `ezenki_rpc::tcp::TcpTransport` over TCP, Unix-domain stream
+sockets, or another compatible Tokio bidirectional stream such as a TLS stream.
 
 ## Use
+
+See the [usage guide](USAGE.md) for setup, request and stream examples,
+cancellation, deadlines, ownership, and shutdown.
 
 Implement `ezenki_rpc::Transport` for the desired connection and pass it to
 `Session::initiate` as `Arc<dyn Transport>`. Either peer may call
@@ -23,10 +27,18 @@ a Reply. Delivery queues are unbounded; applications should consume requests
 and streams and apply their own resource policy. Dropping an async wait does
 not undo an operation already admitted to the session. Dropping the last
 session, receiver, or request handle closes the transport. `close` sends a
-terminal Close frame; `abort` stops the session without a Close frame.
+terminal Close frame; `abort` stops the session without a Close frame. With the
+`tcp` feature, framing errors are returned as protocol errors and I/O failures
+remain available as sources of transport errors. Cancelling an active frame
+read or write closes the connection so an incomplete frame cannot desynchronize
+later traffic.
 
-The default Cargo feature set is empty. Future transport adapters can be
-provided behind independent features. Licensing is not yet specified in this
+The default Cargo feature set is empty. Add `features = ["tcp"]` to enable the
+stream binding. `TcpTransport::new(stream)` consumes an established async
+stream and takes ownership; it does not dial, listen, configure TLS, or perform
+a protocol handshake. TCP, Unix-domain stream sockets and compatible
+TLS-wrapped streams are supported. Payloads are limited to 65,535 bytes per
+frame and are never split automatically. Licensing is not yet specified in this
 repository; resolve it before distributing packages. Validation used
 rustc/cargo 1.100.1; this crate does not declare an MSRV.
 

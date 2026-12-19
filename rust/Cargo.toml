@@ -7,13 +7,22 @@ repository = "https://github.com/ezenki-hq/ezenki-rpc"
 readme = "README.md"
 keywords = ["rpc", "tokio", "protocol"]
 categories = ["network-programming", "asynchronous"]
-include = ["src/**", "tests/**", "examples/**", "README.md", "Cargo.toml", "Cargo.lock"]
+include = ["src/**", "tests/**", "examples/**", "README.md", "USAGE.md", "Cargo.toml", "Cargo.lock"]
 
 [features]
 default = []
+tcp = ["tokio/io-util", "tokio/net"]
 
 [dependencies]
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+
+[[example]]
+name = "interop_peer"
+required-features = ["tcp"]
+
+[[example]]
+name = "tcp_peer"
+required-features = ["tcp"]
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "test-util", "sync", "time", "macros"] }
